@@ -42,6 +42,28 @@ spring:
         "[delivery.timeout.ms]": 30000
         # The events carry no Java type: every service has its own class for them.
         "[spring.json.add.type.headers]": false
+management:
+  # Only the probes of Kubernetes: the health endpoint on the application port, without details.
+  # SecurityConfig opens exactly /actuator/health/liveness and /actuator/health/readiness (GET,
+  # no token); everything else of Actuator is not exposed, and the chain denies it anyway.
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        # Liveness answers "should the container be restarted": only the state of the application
+        # itself, never a store (an outage of MongoDB must not restart the pods).
+        liveness:
+          include: livenessState
+        # Readiness answers "should the Service send requests here": the application accepts
+        # traffic and its own store answers. Nothing else is checked on purpose.
+        readiness:
+          include: readinessState,mongo
 server:
   port: ${SERVER_PORT:8084}
   # The Gateway sends X-Forwarded-*; the Location of a created payment must point to the

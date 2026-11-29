@@ -69,6 +69,27 @@ working directory; the profile `docker` does not (a container gets its settings 
 service, which is the same in every environment. `SpringProfilesTest` checks all of this without
 starting Spring.
 
+## Health probes
+
+The service exposes the two probes of Kubernetes (Spring Boot Actuator) on the application
+port. They need no token, because the kubelet has none, and they answer only
+`{"status":"UP"}` or a failure, never details.
+
+| Path | 200 when | A failure means | Used for |
+|------|----------|-----------------|----------|
+| `GET /actuator/health/liveness` | the application itself is not broken | restart the container | `livenessProbe`, `startupProbe` |
+| `GET /actuator/health/readiness` | the application accepts traffic **and** MongoDB answers | send no requests here | `readinessProbe` |
+
+- **Liveness never looks at a store.** An outage of MongoDB must not restart the pods: a
+  restart would not repair it.
+- **Readiness includes MongoDB**, because the service cannot answer without it. Kafka is not part of it (a lost event is logged and the payment stays saved), and neither is the random number service (its failure is a 502 or 504 of one request).
+- Only these two paths are open (`GET` only). Every other path of Actuator, `/actuator/health`
+  included, is not exposed and is denied by the security chain like any unknown path. The
+  Gateway does not route `/actuator`.
+- The health check of a store has no timeout of its own: when the store hangs, the call hangs
+  until the connection fails. In Kubernetes the `timeoutSeconds` of the probe ends it (the pod
+  becomes not ready), but the thread that served the call stays blocked until then.
+
 ## Run with Docker
 
 ```
@@ -572,6 +593,7 @@ GitHub-owned `actions/*` stay on a major tag.
 
 | Symptom | Cause and fix |
 |---|---|
+| `/actuator/health/readiness` answers 503 | The application refuses traffic (still starting or shutting down) or MongoDB does not answer: check the log and the store |
 | `Could not resolve placeholder 'MONGO_USERNAME'` | there is no `.env` in the working directory of the run (the IDE must run in the project folder) and the variable is not set |
 | `Authentication failed` | the user was created with other values: `docker compose down -v` and start again |
 | `mongodb` exits with `Error: EISDIR: illegal operation on a directory, read` | a file of the project is mounted into a container and the Docker daemon cannot see the drive (a USB drive with Docker Desktop on Windows): it creates an empty directory in its place. The init script is an inline config for this reason; any other `./file:/path` mount from that drive would fail the same way. After the first failed start run `docker compose down -v` (the volume is half initialized) |

@@ -39,6 +39,12 @@ import org.springframework.web.servlet.HandlerExceptionResolver;
  * accident. Whose payment it is, is decided by the payment service from the caller built out of
  * the token, not here.
  *
+ * <p>The two probes of Kubernetes, {@code GET /actuator/health/liveness} and
+ * {@code GET /actuator/health/readiness}, need no token: the kubelet has none. They answer
+ * only {@code {"status":"UP"}} or a failure, with no details (see {@code application.yml});
+ * every other path of Actuator is closed like any unknown path. The Gateway does not route
+ * them.
+ *
  * <p>The ERROR dispatch is permitted: when the servlet container forwards a failed request to
  * the error page, that internal forward must not be denied again, otherwise the client would
  * see 401 or 403 instead of the real status. A direct request to {@code /error} is a normal
@@ -88,6 +94,9 @@ public class SecurityConfig {
           .jwtAuthenticationConverter(jwtConverter)))
       .authorizeHttpRequests(requests -> requests
         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
+        // Probes of Kubernetes: no token, no details.
+        .requestMatchers(HttpMethod.GET, "/actuator/health/liveness",
+          "/actuator/health/readiness").permitAll()
         // The list and the total of everybody's payments are for an admin. These rules must
         // stay before the one for "/api/payments/*", which would match "/total" as an id.
         .requestMatchers(HttpMethod.GET, "/api/payments", "/api/payments/total")
