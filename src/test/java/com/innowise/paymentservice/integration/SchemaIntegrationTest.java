@@ -6,7 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.innowise.paymentservice.config.MongoMigration;
+import com.innowise.paymentservice.migration.CreatePaymentsCollection;
+import com.innowise.paymentservice.migration.CreatePaymentsIndexes;
 import com.innowise.paymentservice.entity.Payment;
 import com.innowise.paymentservice.entity.PaymentStatus;
 import com.mongodb.MongoWriteException;
@@ -45,9 +46,6 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
 
   /** MongoDB error code: a unique index already holds the key. */
   private static final int DUPLICATE_KEY = 11000;
-
-  @Autowired
-  private MongoMigration mongoMigration;
 
   private MongoCollection<Document> payments() {
     return mongoTemplate.getCollection(PAYMENTS);
@@ -120,18 +118,31 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
   }
 
   @Test
-  void theChangelogIsRecordedAndApplyingItAgainChangesNothing() {
-    long recorded = mongoTemplate.getCollection("DATABASECHANGELOG").countDocuments();
+  void theChangeUnitsAreRecordedAndRunningThemAgainChangesNothing() {
+    Document filter = new Document("changeId",
+      new Document("$in", List.of("create-payments-collection", "create-payments-indexes")));
+    long recorded = mongoTemplate.getCollection("mongockChangeLog").countDocuments(filter);
     Set<String> indexNames = indexesByName().keySet();
+    Document validator = validatorOfTheCollection();
 
-    mongoMigration.afterPropertiesSet();
+    // The upgrade path: a collection that exists (it was created by Liquibase before) is
+    // changed in place, never created again.
+    new CreatePaymentsCollection().execute(mongoTemplate);
+    new CreatePaymentsIndexes().execute(mongoTemplate);
 
     assertAll(
-      // One entry per changeSet (001 and 002).
+      // One entry per change unit; the entries of Mongock itself have other ids.
       () -> assertEquals(2, recorded),
-      () -> assertEquals(recorded,
-        mongoTemplate.getCollection("DATABASECHANGELOG").countDocuments()),
-      () -> assertEquals(indexNames, indexesByName().keySet()));
+      () -> assertEquals(indexNames, indexesByName().keySet()),
+      () -> assertEquals(validator, validatorOfTheCollection()));
+  }
+
+  private Document validatorOfTheCollection() {
+    Document info = mongoTemplate.getDb().runCommand(new Document("listCollections", 1)
+      .append("filter", new Document("name", PAYMENTS)));
+    Document options = info.get("cursor", Document.class).getList("firstBatch", Document.class)
+      .get(0).get("options", Document.class);
+    return options.get("validator", Document.class);
   }
 
   @Test

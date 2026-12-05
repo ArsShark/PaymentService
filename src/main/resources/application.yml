@@ -20,7 +20,8 @@ spring:
       # the numeric type of MongoDB, so amounts can be compared and added up by the database.
       representation:
         big-decimal: decimal128
-      # Liquibase is the only owner of the indexes; annotations never create one.
+      # Mongock (the change units of the package "migration") is the only owner of the indexes;
+      # annotations never create one.
       auto-index-creation: false
   kafka:
     # The address of the broker is defined per profile (application-local.yml).
@@ -83,3 +84,8 @@ logging:
   level:
     # The Kafka client logs every configuration value at INFO, again for every client.
     org.apache.kafka: WARN
+mongock:
+  # The change units of the schema: the collection with its validator and its indexes.
+  migration-scan-package: com.innowise.paymentservice.migration
+  # MongoDB transactions need a replica set; the service runs a standalone server and uses none.
+  transactional: false

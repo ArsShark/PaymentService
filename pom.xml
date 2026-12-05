@@ -15,8 +15,9 @@
   <description>Payment Service of the course e-commerce application</description>
   <properties>
     <java.version>21</java.version>
-    <!-- The extension is not managed by Spring Boot. 5.0.x is built against Liquibase 5.0.x. -->
-    <liquibase-mongodb.version>5.0.4</liquibase-mongodb.version>
+    <!-- Not managed by Spring Boot. Mongock 5.5.1 was built for Spring Boot 3 and Spring Data
+         MongoDB 4; it runs on Spring Boot 4.1.1 (the tests prove it). It is in maintenance mode. -->
+    <mongock.version>5.5.1</mongock.version>
     <mapstruct.version>1.6.3</mapstruct.version>
     <lombok-mapstruct-binding.version>0.2.0</lombok-mapstruct-binding.version>
     <wiremock.version>3.13.2</wiremock.version>
@@ -113,15 +114,14 @@
       </exclusions>
     </dependency>
     <dependency>
-      <!-- Only the core library: Spring Boot has no Liquibase auto-configuration for MongoDB
-           (SpringLiquibase needs a JDBC DataSource), so MongoMigration runs it by hand. -->
-      <groupId>org.liquibase</groupId>
-      <artifactId>liquibase-core</artifactId>
+      <groupId>io.mongock</groupId>
+      <artifactId>mongock-springboot-v3</artifactId>
+      <version>${mongock.version}</version>
     </dependency>
     <dependency>
-      <groupId>org.liquibase.ext</groupId>
-      <artifactId>liquibase-mongodb</artifactId>
-      <version>${liquibase-mongodb.version}</version>
+      <groupId>io.mongock</groupId>
+      <artifactId>mongodb-springdata-v4-driver</artifactId>
+      <version>${mongock.version}</version>
     </dependency>
     <dependency>
       <groupId>org.mapstruct</groupId>

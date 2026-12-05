@@ -155,7 +155,7 @@ jobs:
 
       # The service has no health endpoint before the Kubernetes task. A request without a token
       # is answered with the 401 of the security chain, so the answer proves that the context
-      # started: the Liquibase changelog ran on MongoDB, the Kafka producer and the key set
+      # started: the Mongock change units ran on MongoDB, the Kafka producer and the key set
       # settings were read, the web server listens.
       - name: Wait for the application
         run: |

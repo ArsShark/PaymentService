@@ -17,7 +17,7 @@ import org.testcontainers.utility.DockerImageName;
  * {@code docker-compose.yml}, so the tests use the same credentials path as the real
  * application. Spring manages its lifecycle (it is a bean). The address is given to the
  * application through {@code spring.mongodb.*}, the same properties that production uses; both
- * the MongoDB client of Spring Data and {@code MongoMigration} read them. So the tests need no
+ * the MongoDB client of Spring Data (and so Mongock) reads them. So the tests need no
  * environment variables.
  */
 @TestConfiguration(proxyBeanMethods = false)

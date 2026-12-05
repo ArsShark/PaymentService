@@ -12,7 +12,7 @@ system with the Authentication Service, the API Gateway, the User Service and th
 ## Stack
 
 - Java 21, Spring Boot 4.1.1 (Spring MVC, Spring Data MongoDB)
-- MongoDB 8 with Liquibase migrations (extension `liquibase-mongodb`)
+- MongoDB 8 with Mongock migrations (change units, `mongock-springboot-v3`)
 - Apache Kafka 4 (KRaft, Spring for Apache Kafka): the event of every payment, JSON
 - Bean Validation, MapStruct, `RestClient` for the call to the random number service
 - Log4j2 (SLF4J API in the code)
@@ -48,7 +48,7 @@ every default.
 | `LOG_DIR` | `logs` | folder of the log files |
 
 Credentials are never stored in the repository. The application is configured with host, port
-and database, not with `spring.mongodb.uri`: the Liquibase migration reads the same settings.
+and database, not with `spring.mongodb.uri`.
 
 There is no `INTERNAL_API_KEY`: the service has no internal endpoints and calls no internal
 endpoint of another service. Fixed in `application.yml`: at most 100 items per page and
@@ -125,9 +125,9 @@ The image creates the **administrator** (`MONGO_ROOT_USERNAME`) in the database 
 of `docker/mongodb` then creates the **user of the application** (`MONGO_USERNAME`), also in
 `admin`, with a role `<MONGO_DB>_app` on the one database of the application (`MONGO_DB`). The
 role is the built-in `readWrite` plus the one action `collMod`: the user can create the
-collection and its indexes (the Liquibase changelog does), read and write documents, and change
-the validator of the history collection of Liquibase (`DATABASECHANGELOG`), which `readWrite`
-alone does not allow. It cannot create users, drop the database or touch another database
+collection, its indexes and the collections of Mongock (the change units do), read and write
+documents, and change the validator of the collection (`collMod`), which `readWrite` alone does
+not allow. It cannot create users, drop the database or touch another database
 (least privilege). The application runs as this user, with `MONGO_AUTH_DB=admin` (the default).
 
 The script reaches the container as an inline `configs` entry of `docker-compose.yml`, not as a
@@ -172,22 +172,26 @@ environment variables win over `.env`. In the `docker` profile `.env` is not rea
 
 ## Database
 
-The collection `payments` is created by Liquibase when the application starts
-(`src/main/resources/db/changelog`). Spring Boot has no Liquibase support for MongoDB, so
-`MongoMigration` runs the changelog by hand. It reads the files through the resource loader of
-Spring (`SpringResourceAccessor`) and puts that accessor into the current Liquibase scope, as
-`SpringLiquibase` does: precautions for the executable jar of Spring Boot.
+The collection `payments` is created by Mongock when the application starts. The change units
+are classes of the package `migration` (`@ChangeUnit`), applied in the order of their `order`:
 
-The Liquibase MongoDB extension had a real problem there. When the connection has no `appName`,
-`MongoConnection.getVersion()` builds the URL of its own manifest from the text before the FIRST
-`!` of the URL of its class. In the executable jar the URL is
-`jar:nested:/app/app.jar/!BOOT-INF/lib/liquibase-mongodb.jar!/...`, so the manifest URL has an
-empty nested entry and the loader of Spring Boot fails with `nestedEntryName must not be empty`
-(liquibase-mongodb issue 612). On a plain class path there is one `!` and it works, so the IDE
-and the tests never showed it; only the container did. `MongoDriverProperties` gives the
-connection an `appName`, so the extension never asks for its version. `MongoDriverPropertiesTest`
-pins this contract; the run of the container is the proof, so run it after any change in how
-Liquibase starts.
+| Unit | What it does |
+|---|---|
+| `001` `create-payments-collection` | creates the collection with its validator (the schema below), or sets the validator of an existing collection with `collMod` |
+| `002` `create-payments-indexes` | creates the four indexes with `createIndexes` (a repeated call with the same indexes changes nothing) |
+
+Both units are idempotent, so a database that was created by the Liquibase changelog (the
+previous version of the project) is upgraded in place: the same collection and indexes get the
+same validator and indexes again, and Mongock records the units in its own history. An applied
+unit is never edited: a change of the schema is a new unit with the next `order`.
+
+Mongock keeps its history in the collections `mongockChangeLog` and `mongockLock` of the same
+database and takes a lock while it runs, so two instances never migrate at the same time. It runs
+as an `ApplicationRunner` (after the context is built; a failure stops the start). It is
+switched on in `MongockConfig`, not on the application class: a `@WebMvcTest` slice uses the
+application class as its configuration and must not start the runner. The version 5.5.1 was built
+for Spring Boot 3 and Spring Data MongoDB 4; it runs on Spring Boot 4.1.1 (the tests prove it),
+but Mongock itself is in maintenance mode.
 
 | Field | BSON type | Meaning |
 |---|---|---|
@@ -485,7 +489,7 @@ server instead of the random number service, see `RandomApiStub`):
 | `ForwardedHeadersIntegrationTest` | the `Location` of a created payment follows the `X-Forwarded-*` headers of the Gateway |
 | `PaymentConcurrencyIntegrationTest` | eight parallel payments of one order, repeated five times: with the answer delayed so that the unique index decides, exactly one 201, seven 409, one document and one event; with mixed numbers, only what holds whichever way the requests interleave |
 | `ApiSecretsNotLoggedIntegrationTest` | one run with every kind of success and refusal, then no token, email, address of the key set or of the random number service, database password, duplicate key text or value of a refused request is in the log |
-| `MongoInitScriptIntegrationTest` | an empty `mongo:8` container with the init script, like Compose starts it (own container, no Spring context): the user of the application applies the Liquibase changelog, cannot touch another database and cannot create users, even with a password full of special characters |
+| `MongoInitScriptIntegrationTest` | an empty `mongo:8` container with the init script, like Compose starts it (own container, no Spring context): the user of the application runs the change units, cannot touch another database and cannot create users, even with a password full of special characters |
 | `KafkaOutageIntegrationTest` | the broker is paused: the payment is answered and saved, the HTTP thread is not held, one line at ERROR level names the payment, the order and the class of the cause; the producer works again after the resume |
 
 `PaymentApiIntegrationTest` (a 504 takes as long as the read timeout, 5 s),
@@ -526,7 +530,7 @@ The workflow `.github/workflows/ci.yml` (GitHub Actions) runs on every push, on 
 | `build`  | Upload reports                        | JUnit and JaCoCo reports as the artifact `reports` (kept 14 days) |
 | `docker` | Build the image                       | builds the image from the `Dockerfile` into the Docker daemon of the runner, on every run (after `build` succeeded) |
 | `docker` | Start the service with MongoDB and Kafka | starts that image with the `docker-compose.yml` of the repository and a `.env` made from `.env.example`, and waits until the services run and MongoDB and Kafka are healthy |
-| `docker` | Wait for the application, Check the container and the topic | a request without a token is answered with the 401 of the security chain (so the context started and the Liquibase changelog ran), the process runs as the user `app`, the topic `payment-events` exists |
+| `docker` | Wait for the application, Check the container and the topic | a request without a token is answered with the 401 of the security chain (so the context started and the Mongock change units ran), the process runs as the user `app`, the topic `payment-events` exists |
 | `docker` | Show the logs, Stop the service       | the logs of the containers on a failure; the containers and their volumes are always removed |
 | `docker` | Push the image                        | the same layers from the cache of the build step; only on pushes to `main` or on a manual run with `publish` ticked |
 
@@ -583,7 +587,7 @@ GitHub-owned `actions/*` stay on a major tag.
 | The step "Code analysis" fails with an authorization error | `SONAR_TOKEN`, `SONAR_ORGANIZATION` or `SONAR_PROJECT_KEY` is missing or wrong, or Automatic Analysis is still switched on in the SonarQube Cloud project. |
 | The step "Code analysis" fails after the analysis | The quality gate failed. Open the link in the log, fix the issue or, for a rule that does not apply (for example "CSRF protection is disabled": the API is stateless, the token is in a header and there are no cookies), set the status in SonarQube Cloud to Accepted with a reason. |
 | A step fails with `toomanyrequests` | Docker Hub limits the anonymous pulls of `mongo:8` and `apache/kafka:4.2.0` (the tests and the check of the image both pull them). Re-run the job. |
-| "Start the service with MongoDB and Kafka" fails | Read the step "Show the logs of the containers". The usual causes are the ones of "Troubleshooting" below: the init script of MongoDB, the changelog, the address of Kafka. |
+| "Start the service with MongoDB and Kafka" fails | Read the step "Show the logs of the containers". The usual causes are the ones of "Troubleshooting" below: the init script of MongoDB, the change units, the address of Kafka. |
 | "Start the service" fails with an unknown key `configs` or `content` | `docker compose` of the runner is older than 2.23.1 (the first line of the step prints its version). |
 | "Wait for the application" ends with the status `000` | Nothing listens on 8084: the application stopped or is still starting after two minutes; the logs are printed after the failure. |
 | `docker pull` of the image is denied | The package is private. Make it public in the package settings of the repository owner. |
@@ -602,9 +606,7 @@ GitHub-owned `actions/*` stay on a major tag.
 | `port is already allocated` or `address already in use` for 8084 | the application still runs in the IDE |
 | In the container every call is a 401 and the log has `A token could not be verified` | the Authentication Service does not run on the host (8081), or the Windows firewall blocks the connection from Docker to its Java process (allow Java), or `.env` sets a `localhost` address in `AUTH_JWKS_URI` |
 | In the container a payment is a 502 `The random number service is not available` | the container has no access to the internet, or the quota of random.org is used up; a stand-in service can be set with `RANDOM_API_URI` |
-| `Applying the MongoDB changelog failed: ... IllegalArgumentException: nestedEntryName must not be empty` (only in the container) | `MongoConnection.getVersion()` of the Liquibase MongoDB extension fails on the nested jar of Spring Boot unless the connection has an `appName`: `MongoDriverProperties` gives it one. If the message comes back, the frames after `where:` name the class: see the section Database |
-| `Applying the MongoDB changelog failed: ... | where: <frames>` | the text after `where:` is the first frames of the innermost cause (names of code only, never messages): they say which class of which library failed. Send them when a startup failure is unclear |
-| `Applying the MongoDB changelog failed: ... timed out` | MongoDB is not running or the port is different |
+| The log has `MongoTimeoutException` or `Connection refused` at the start | MongoDB is not running, its port is not published to the host (start it with the file `docker-compose.dev.yml`, see "Run locally (the application in the IDE)") or it is still starting (use `--wait`) |
 | Every call is a 401 and the log has `A token could not be verified` | the Authentication Service is not running or `AUTH_JWKS_URI` points to another address; in a container `localhost` is the container itself |
 | Every call is a 401 and the log has no such line | the token is not valid: expired (15 minutes), another issuer (`JWT_ISSUER`), or a refresh token instead of an access token |
 | `POST /api/payments` is a 403 for an admin | the token has no `user_id`: the first admin of the Authentication Service has no profile, so there is no payer. Pay as a user |
