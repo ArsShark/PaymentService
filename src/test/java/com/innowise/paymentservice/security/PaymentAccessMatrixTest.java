@@ -49,10 +49,10 @@ import org.springframework.test.web.servlet.request.RequestPostProcessor;
  * answers every call, so the status of an allowed call is the success status and nothing but the
  * rules can produce a 401 or a 403.
  *
- * <p>The rows that matter most: {@code /total} is not the id of a payment (a user is refused),
- * an admin without a profile cannot pay or ask for own payments, a payment never changes (no
- * method that updates or deletes is open, even for an admin), and an unknown path is a 401 for an
- * anonymous caller and a 403 for an authenticated one, never a 404.
+ * <p>The rows that matter most: {@code /summary} is not the id of a payment (a user is refused),
+ * an admin without a profile cannot pay, a user cannot ask for the summary of another user, a
+ * payment never changes (no method that updates or deletes is open, even for an admin), and an
+ * unknown path is a 401 for an anonymous caller and a 403 for an authenticated one, never a 404.
  */
 @WebMvcTest(controllers = PaymentController.class,
   excludeAutoConfiguration = UserDetailsServiceAutoConfiguration.class)
@@ -99,18 +99,27 @@ class PaymentAccessMatrixTest {
       new Row("POST /api/payments", () -> post("/api/payments")
         .contentType(MediaType.APPLICATION_JSON).content(BODY),
         UNAUTHORIZED, CREATED, CREATED, FORBIDDEN),
+      // A user lists his own payments (the filter of the payer is his token); an admin all.
       new Row("GET /api/payments", () -> get("/api/payments"),
-        UNAUTHORIZED, FORBIDDEN, OK, OK),
+        UNAUTHORIZED, OK, OK, OK),
       new Row("GET /api/payments/{id}", () -> get("/api/payments/{id}", ID),
         UNAUTHORIZED, OK, OK, OK),
-      new Row("GET /api/payments/my", () -> get("/api/payments/my"),
-        UNAUTHORIZED, OK, OK, FORBIDDEN),
-      new Row("GET /api/payments/my/total", () -> get("/api/payments/my/total")
+      // The summary of a user: that user (the profile 7 of the test token) or an admin.
+      new Row("GET /api/payments/users/7/summary", () -> get("/api/payments/users/7/summary")
         .param("from", PERIOD_FROM).param("before", PERIOD_BEFORE),
-        UNAUTHORIZED, OK, OK, FORBIDDEN),
-      new Row("GET /api/payments/total", () -> get("/api/payments/total")
+        UNAUTHORIZED, OK, OK, OK),
+      new Row("GET /api/payments/users/8/summary", () -> get("/api/payments/users/8/summary")
         .param("from", PERIOD_FROM).param("before", PERIOD_BEFORE),
         UNAUTHORIZED, FORBIDDEN, OK, OK),
+      new Row("GET /api/payments/summary", () -> get("/api/payments/summary")
+        .param("from", PERIOD_FROM).param("before", PERIOD_BEFORE),
+        UNAUTHORIZED, FORBIDDEN, OK, OK),
+      // The old paths are gone. "my" and "total" are ordinary ids now: the chain lets a role in
+      // and the real service answers 404 (the service is a mock here).
+      new Row("GET /api/payments/my", () -> get("/api/payments/my"),
+        UNAUTHORIZED, OK, OK, OK),
+      new Row("GET /api/payments/total", () -> get("/api/payments/total"),
+        UNAUTHORIZED, OK, OK, OK),
       // A payment never changes: nothing that updates or deletes is open, not even to an admin.
       new Row("PUT /api/payments/{id}", () -> put("/api/payments/{id}", ID)
         .contentType(MediaType.APPLICATION_JSON).content(BODY),
@@ -125,7 +134,7 @@ class PaymentAccessMatrixTest {
       new Row("POST /api/payments/{id}", () -> post("/api/payments/{id}", ID)
         .contentType(MediaType.APPLICATION_JSON).content(BODY),
         UNAUTHORIZED, FORBIDDEN, FORBIDDEN, FORBIDDEN),
-      new Row("POST /api/payments/total", () -> post("/api/payments/total")
+      new Row("POST /api/payments/summary", () -> post("/api/payments/summary")
         .contentType(MediaType.APPLICATION_JSON).content(BODY),
         UNAUTHORIZED, FORBIDDEN, FORBIDDEN, FORBIDDEN),
       // Paths that do not exist are closed by the chain before Spring MVC sees them.

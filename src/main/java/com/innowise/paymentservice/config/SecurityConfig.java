@@ -97,15 +97,16 @@ public class SecurityConfig {
         // Probes of Kubernetes: no token, no details.
         .requestMatchers(HttpMethod.GET, "/actuator/health/liveness",
           "/actuator/health/readiness").permitAll()
-        // The list and the total of everybody's payments are for an admin. These rules must
-        // stay before the one for "/api/payments/*", which would match "/total" as an id.
-        .requestMatchers(HttpMethod.GET, "/api/payments", "/api/payments/total")
-        .hasRole(ADMIN)
+        // The total of everybody's payments is for an admin. This rule must stay before the one
+        // for "/api/payments/*", which would match "/summary" as an id.
+        .requestMatchers(HttpMethod.GET, "/api/payments/summary").hasRole(ADMIN)
+        // Both roles may call the rest; the controller and the service decide what the caller
+        // sees: the list of a user is only his own, the summary of a user is for that user or an
+        // admin, and a payment of somebody else is a 404. A payment never changes: no other
+        // method is opened.
         .requestMatchers(HttpMethod.POST, "/api/payments").hasAnyRole(ADMIN, USER)
-        // The rest is open to both roles; the service decides whose payment it is (a payment
-        // of somebody else is a 404). A payment never changes: no other method is opened.
-        .requestMatchers(HttpMethod.GET, "/api/payments/my", "/api/payments/my/total")
-        .hasAnyRole(ADMIN, USER)
+        .requestMatchers(HttpMethod.GET, "/api/payments").hasAnyRole(ADMIN, USER)
+        .requestMatchers(HttpMethod.GET, "/api/payments/users/*/summary").hasAnyRole(ADMIN, USER)
         .requestMatchers(HttpMethod.GET, "/api/payments/*").hasAnyRole(ADMIN, USER)
         .anyRequest().denyAll())
       .build();

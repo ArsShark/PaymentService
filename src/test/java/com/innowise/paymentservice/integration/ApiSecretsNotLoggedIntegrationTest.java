@@ -114,11 +114,11 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
       mockMvc.perform(pay(boss, 708_003, "5.00")).andExpect(status().isCreated());
       String id = idOf(paid);
       mockMvc.perform(as(get("/api/payments/{id}", id), anna)).andExpect(status().isOk());
-      mockMvc.perform(as(get("/api/payments/my"), anna)).andExpect(status().isOk());
+      mockMvc.perform(as(get("/api/payments"), anna)).andExpect(status().isOk());
       mockMvc.perform(get("/api/payments")).andExpect(status().isOk());
-      mockMvc.perform(as(get(String.format("/api/payments/my/total?%s", PERIOD)), anna))
+      mockMvc.perform(as(get(String.format("/api/payments/users/7/summary?%s", PERIOD)), anna))
         .andExpect(status().isOk());
-      mockMvc.perform(get(String.format("/api/payments/total?%s", PERIOD)))
+      mockMvc.perform(get(String.format("/api/payments/summary?%s", PERIOD)))
         .andExpect(status().isOk());
 
       // Refusals: 404 (a foreign payment and an id that is no id), 409, 403, and bad requests.
@@ -127,11 +127,12 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
       mockMvc.perform(as(get("/api/payments/secretpathid"), anna))
         .andExpect(status().isNotFound());
       mockMvc.perform(pay(anna, 708_001, "24.00")).andExpect(status().isConflict());
-      mockMvc.perform(as(get("/api/payments"), anna)).andExpect(status().isForbidden());
+      mockMvc.perform(as(get(String.format("/api/payments/users/8/summary?%s", PERIOD)), anna))
+        .andExpect(status().isForbidden());
       mockMvc.perform(pay(ADMIN_TOKEN, 708_004, "24.00")).andExpect(status().isForbidden());
       mockMvc.perform(get("/api/payments").param("status", "secret-status-value"))
         .andExpect(status().isBadRequest());
-      mockMvc.perform(get("/api/payments/total")
+      mockMvc.perform(get("/api/payments/summary")
           .param("from", "secret-date-value").param("before", "2026-11-20T00:00:00Z"))
         .andExpect(status().isBadRequest());
       mockMvc.perform(get("/api/payments").param("sort", "secret-sort-property"))
@@ -146,9 +147,9 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
         .andExpect(status().isUnsupportedMediaType());
 
       // 401: no token and every kind of bad token.
-      anonymous.perform(get("/api/payments/my")).andExpect(status().isUnauthorized());
+      anonymous.perform(get("/api/payments")).andExpect(status().isUnauthorized());
       for (String bad : new String[] {expired, anotherKey, garbage}) {
-        anonymous.perform(as(get("/api/payments/my"), bad)).andExpect(status().isUnauthorized());
+        anonymous.perform(as(get("/api/payments"), bad)).andExpect(status().isUnauthorized());
       }
 
       // The troubles of the random number service: an error status, a broken connection and an

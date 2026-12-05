@@ -86,33 +86,24 @@ public class PaymentController {
   }
 
   /**
-   * Returns a page of the payments of everybody that match the filter. Admin only. The
-   * parameters are optional and combined with AND.
+   * Returns a page of payments that match the filter; the parameters are optional and combined
+   * with AND. An admin sees the payments of everybody and may filter by {@code userId}. A user
+   * sees only his own: a {@code userId} that he sends is replaced by the one of his token, and a
+   * token without a profile is refused with 403.
    */
   @GetMapping
-  @PreAuthorize(AccessRules.ADMIN_ONLY)
-  public ResponseEntity<PageResponse<PaymentResponse>> getAll(
+  @PreAuthorize(AccessRules.ANY_ROLE)
+  public ResponseEntity<PageResponse<PaymentResponse>> getAll(Authentication authentication,
     @RequestParam(required = false) Long userId,
     @RequestParam(required = false) Long orderId,
     @RequestParam(required = false) PaymentStatus status,
     @PageableDefault(size = DEFAULT_PAGE_SIZE, sort = "timestamp",
       direction = Sort.Direction.DESC) Pageable pageable) {
-    PaymentFilter filter = new PaymentFilter(userId, orderId, status);
-    return ResponseEntity.ok(
-      PageResponse.from(paymentService.findAll(filter, SORT.apply(pageable))));
-  }
-
-  /**
-   * Returns a page of the own payments of the profile of the token. There is no {@code userId}
-   * parameter: the payer is always the caller.
-   */
-  @GetMapping("/my")
-  @PreAuthorize(AccessRules.ANY_ROLE)
-  public ResponseEntity<PageResponse<PaymentResponse>> getMy(Authentication authentication,
-    @RequestParam(required = false) Long orderId,
-    @RequestParam(required = false) PaymentStatus status,
-    @PageableDefault(size = DEFAULT_PAGE_SIZE, sort = "timestamp",
-      direction = Sort.Direction.DESC) Pageable pageable) {
+    if (Callers.from(authentication).admin()) {
+      PaymentFilter filter = new PaymentFilter(userId, orderId, status);
+      return ResponseEntity.ok(
+        PageResponse.from(paymentService.findAll(filter, SORT.apply(pageable))));
+    }
     Caller owner = Callers.owner(authentication);
     PaymentFilter filter = new PaymentFilter(null, orderId, status);
     return ResponseEntity.ok(PageResponse.from(
@@ -120,24 +111,25 @@ public class PaymentController {
   }
 
   /**
-   * Returns the total of the successful payments of the profile of the token in the period
+   * Returns the total of the successful payments of one user in the period
    * {@code [from, before)}. Both bounds are required ISO-8601 instants; an empty period is a 400.
+   * An admin may ask for any user, a user only for himself (403 otherwise).
    */
-  @GetMapping("/my/total")
+  @GetMapping("/users/{userId}/summary")
   @PreAuthorize(AccessRules.ANY_ROLE)
-  public ResponseEntity<PaymentTotalResponse> getMyTotal(Authentication authentication,
-    @RequestParam Instant from, @RequestParam Instant before) {
-    Caller owner = Callers.owner(authentication);
-    return ResponseEntity.ok(paymentService.totalOfUser(owner.userId(), from, before));
+  public ResponseEntity<PaymentTotalResponse> getUserSummary(Authentication authentication,
+    @PathVariable Long userId, @RequestParam Instant from, @RequestParam Instant before) {
+    Callers.ofUser(authentication, userId);
+    return ResponseEntity.ok(paymentService.totalOfUser(userId, from, before));
   }
 
   /**
    * Returns the total of the successful payments of all users in the period
    * {@code [from, before)}. Admin only.
    */
-  @GetMapping("/total")
+  @GetMapping("/summary")
   @PreAuthorize(AccessRules.ADMIN_ONLY)
-  public ResponseEntity<PaymentTotalResponse> getTotal(@RequestParam Instant from,
+  public ResponseEntity<PaymentTotalResponse> getSummary(@RequestParam Instant from,
     @RequestParam Instant before) {
     return ResponseEntity.ok(paymentService.totalOfAll(from, before));
   }

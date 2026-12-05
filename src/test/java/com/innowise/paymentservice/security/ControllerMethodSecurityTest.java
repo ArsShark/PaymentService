@@ -33,10 +33,9 @@ class ControllerMethodSecurityTest {
     Map<String, String> expected = Map.of(
       "create", AccessRules.ANY_ROLE,
       "getById", AccessRules.ANY_ROLE,
-      "getAll", AccessRules.ADMIN_ONLY,
-      "getMy", AccessRules.ANY_ROLE,
-      "getMyTotal", AccessRules.ANY_ROLE,
-      "getTotal", AccessRules.ADMIN_ONLY);
+      "getAll", AccessRules.ANY_ROLE,
+      "getUserSummary", AccessRules.ANY_ROLE,
+      "getSummary", AccessRules.ADMIN_ONLY);
 
     assertEquals(expected, rulesOf(PaymentController.class));
   }

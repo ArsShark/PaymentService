@@ -60,6 +60,25 @@ public final class Callers {
     return caller;
   }
 
+  /**
+   * Builds the caller of an operation on the payments of ONE user: an admin may ask for any user,
+   * a user only for himself. The decision is made from the id alone, with no access to the
+   * database, so the answer does not reveal whether the id exists.
+   *
+   * @param authentication the authentication of the request
+   * @param userId the user whose payments are asked for
+   * @return the caller
+   * @throws AccessDeniedException if the authentication is not a verified access token, or the
+   *   caller is not an admin and not that user
+   */
+  public static Caller ofUser(Authentication authentication, Long userId) {
+    Caller caller = from(authentication);
+    if (!caller.admin() && !userId.equals(caller.userId())) {
+      throw new AccessDeniedException("The caller is not this user");
+    }
+    return caller;
+  }
+
   private static Jwt tokenOf(Authentication authentication) {
     if (authentication != null && authentication.getPrincipal() instanceof Jwt jwt) {
       return jwt;

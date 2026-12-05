@@ -325,10 +325,9 @@ The payer of a payment is the profile in the token (`user_id`), never a field of
 |---|---|---|---|
 | `POST /api/payments` | `USER`, `ADMIN` with a profile | body `{"orderId": 5, "amount": 24.00}` | 201 with the payment and `Location: /api/payments/<id>`, also when the status is `FAILED` |
 | `GET /api/payments/{id}` | the payer, `ADMIN` | | 200, or 404 |
-| `GET /api/payments` | `ADMIN` | `userId`, `orderId`, `status`, `page`, `size`, `sort` | 200 with a page of the payments of everybody |
-| `GET /api/payments/my` | `USER`, `ADMIN` with a profile | `orderId`, `status`, `page`, `size`, `sort` | 200 with a page of the own payments |
-| `GET /api/payments/my/total` | `USER`, `ADMIN` with a profile | `from`, `before` (required) | 200 `{"total", "count", "from", "before"}` |
-| `GET /api/payments/total` | `ADMIN` | `from`, `before` (required) | 200, the same shape, all payers |
+| `GET /api/payments` | `USER`, `ADMIN` | `userId`, `orderId`, `status`, `page`, `size`, `sort` | 200 with a page of payments. An `ADMIN` sees everybody and may filter by `userId`; a `USER` sees only his own (a `userId` that he sends is replaced by the one of his token; a token without `user_id` is a 403) |
+| `GET /api/payments/users/{userId}/summary` | `ADMIN`, or the `USER` whose `user_id` is `userId` (403 for another user) | `from`, `before` (required) | 200 `{"total", "count", "from", "before"}`: the successful payments of that user |
+| `GET /api/payments/summary` | `ADMIN` | `from`, `before` (required) | 200, the same shape, all payers |
 
 A payment: `{"id", "orderId", "userId", "status": "SUCCESS" or "FAILED", "timestamp", "amount"}`.
 The status comes from the random number service (even is `SUCCESS`), the time from the clock of
@@ -553,7 +552,7 @@ placeholders of `.env.example` are enough):
 docker build -t payment-service:dev .
 Copy-Item .env.example .env
 docker compose up -d --no-build --wait --wait-timeout 180
-curl.exe --noproxy "*" -i http://localhost:8084/api/payments/my      # 401
+curl.exe --noproxy "*" -i http://localhost:8084/api/payments        # 401
 docker compose exec -T app id -un                                    # app
 docker compose down -v
 ```

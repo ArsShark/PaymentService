@@ -58,20 +58,20 @@ class ApiSecurityIntegrationTest extends AbstractIntegrationTest {
     paymentRepository.insert(payment(2, 7, PaymentStatus.FAILED));
     paymentRepository.insert(payment(3, 8, PaymentStatus.SUCCESS));
 
-    getAs(user(7), "/api/payments/my").andExpectAll(
+    getAs(user(7), "/api/payments").andExpectAll(
       status().isOk(),
       jsonPath("$.totalElements").value(2),
       jsonPath("$.content.length()").value(2),
       jsonPath("$.content[?(@.userId != 7)]").isEmpty());
   }
 
-  /** The payer is the token: a {@code userId} in the query changes nothing. */
+  /** The payer of a user is his token: a {@code userId} in the query is replaced. */
   @Test
-  void aUserIdInTheQueryOfTheOwnListChangesNothing() throws Exception {
+  void aUserIdInTheQueryOfAUsersListChangesNothing() throws Exception {
     paymentRepository.insert(payment(1, 7, PaymentStatus.SUCCESS));
     paymentRepository.insert(payment(3, 8, PaymentStatus.SUCCESS));
 
-    getAs(user(7), "/api/payments/my?userId=8").andExpectAll(
+    getAs(user(7), "/api/payments?userId=8").andExpectAll(
       status().isOk(),
       jsonPath("$.totalElements").value(1),
       jsonPath("$.content[0].userId").value(7));
@@ -141,17 +141,31 @@ class ApiSecurityIntegrationTest extends AbstractIntegrationTest {
   }
 
   @Test
-  void aUserIsRefusedTheListAndTheTotalOfEverybody() throws Exception {
+  void aUserIsRefusedTheTotalOfEverybodyAndTheSummaryOfAnotherUser() throws Exception {
     paymentRepository.insert(payment(3, 8, PaymentStatus.SUCCESS));
 
     assertAll(
-      () -> getAs(user(7), "/api/payments").andExpectAll(
+      () -> getAs(user(7), String.format("/api/payments/summary?from=%s&before=%s",
+        PERIOD_FROM, PERIOD_BEFORE)).andExpectAll(
         status().isForbidden(), problemJson(),
         jsonPath("$.detail").value("Access is denied")),
-      () -> getAs(user(7), String.format("/api/payments/total?from=%s&before=%s",
+      () -> getAs(user(7), String.format("/api/payments/users/8/summary?from=%s&before=%s",
         PERIOD_FROM, PERIOD_BEFORE)).andExpectAll(
         status().isForbidden(), problemJson(),
         jsonPath("$.detail").value("Access is denied")));
+  }
+
+  /** An admin may ask for the summary of any user; the other users' payments do not count. */
+  @Test
+  void anAdminGetsTheSummaryOfOneUser() throws Exception {
+    paymentRepository.insert(payment(1, 7, PaymentStatus.SUCCESS, IN_PERIOD, "24.00"));
+    paymentRepository.insert(payment(4, 8, PaymentStatus.SUCCESS, IN_PERIOD, "77.00"));
+
+    mockMvc.perform(get(String.format("/api/payments/users/8/summary?from=%s&before=%s",
+      PERIOD_FROM, PERIOD_BEFORE))).andExpectAll(
+      status().isOk(),
+      jsonPath("$.total").value(77.00),
+      jsonPath("$.count").value(1));
   }
 
   /** The total counts the successful payments of the caller, inside the half-open period. */
@@ -164,7 +178,7 @@ class ApiSecurityIntegrationTest extends AbstractIntegrationTest {
     paymentRepository.insert(payment(5, 7, PaymentStatus.SUCCESS,
       Instant.parse(PERIOD_BEFORE), "5.00"));
 
-    getAs(user(7), String.format("/api/payments/my/total?from=%s&before=%s",
+    getAs(user(7), String.format("/api/payments/users/7/summary?from=%s&before=%s",
       PERIOD_FROM, PERIOD_BEFORE)).andExpectAll(
       status().isOk(),
       jsonPath("$.total").value(34.50),
@@ -179,7 +193,7 @@ class ApiSecurityIntegrationTest extends AbstractIntegrationTest {
     paymentRepository.insert(payment(4, 8, PaymentStatus.SUCCESS, IN_PERIOD, "77.00"));
     paymentRepository.insert(payment(3, 7, PaymentStatus.FAILED, IN_PERIOD, "99.00"));
 
-    mockMvc.perform(get(String.format("/api/payments/total?from=%s&before=%s",
+    mockMvc.perform(get(String.format("/api/payments/summary?from=%s&before=%s",
       PERIOD_FROM, PERIOD_BEFORE))).andExpectAll(
       status().isOk(),
       jsonPath("$.total").value(101.00),
@@ -188,7 +202,7 @@ class ApiSecurityIntegrationTest extends AbstractIntegrationTest {
 
   @Test
   void aTotalOfAPeriodWithoutPaymentsIsZero() throws Exception {
-    getAs(user(7), String.format("/api/payments/my/total?from=%s&before=%s",
+    getAs(user(7), String.format("/api/payments/users/7/summary?from=%s&before=%s",
       PERIOD_FROM, PERIOD_BEFORE)).andExpectAll(
       status().isOk(),
       jsonPath("$.total").value(0.00),
@@ -197,7 +211,7 @@ class ApiSecurityIntegrationTest extends AbstractIntegrationTest {
 
   @Test
   void anEmptyPeriodIsA400() throws Exception {
-    getAs(adminWithProfile(), String.format("/api/payments/my/total?from=%s&before=%s",
+    getAs(adminWithProfile(), String.format("/api/payments/users/7/summary?from=%s&before=%s",
       PERIOD_FROM, PERIOD_FROM)).andExpectAll(
       status().isBadRequest(), problemJson());
   }

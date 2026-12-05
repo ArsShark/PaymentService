@@ -317,15 +317,15 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
     mockMvc.perform(get(String.format("/api/payments/%s", id))
         .header(HttpHeaders.AUTHORIZATION, bearer(boris())))
       .andExpectAll(status().isNotFound(), jsonPath("$.detail").value("Payment not found"));
-    mockMvc.perform(get("/api/payments/my").header(HttpHeaders.AUTHORIZATION, bearer(anna())))
+    mockMvc.perform(get("/api/payments").header(HttpHeaders.AUTHORIZATION, bearer(anna())))
       .andExpectAll(status().isOk(), jsonPath("$.totalElements").value(2));
-    mockMvc.perform(get("/api/payments/my").header(HttpHeaders.AUTHORIZATION, bearer(boris())))
+    mockMvc.perform(get("/api/payments").header(HttpHeaders.AUTHORIZATION, bearer(boris())))
       .andExpectAll(status().isOk(), jsonPath("$.totalElements").value(0));
-    mockMvc.perform(get(String.format("/api/payments/my/total?%s", period))
+    mockMvc.perform(get(String.format("/api/payments/users/7/summary?%s", period))
         .header(HttpHeaders.AUTHORIZATION, bearer(anna())))
       .andExpectAll(status().isOk(), jsonPath("$.total").value(24.00),
         jsonPath("$.count").value(1));
-    mockMvc.perform(get(String.format("/api/payments/total?%s", period)))
+    mockMvc.perform(get(String.format("/api/payments/summary?%s", period)))
       .andExpectAll(status().isOk(), jsonPath("$.total").value(24.00),
         jsonPath("$.count").value(1));
   }
