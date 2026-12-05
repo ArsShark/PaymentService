@@ -273,7 +273,7 @@ MongoDB stores atomically, and nothing in the service needs a multi-document tra
 4. The payment gets the time of the application clock, taken after the number arrived, and is
    inserted. The unique index has the last word when two requests for one order arrive together:
    the loser gets the same `OrderAlreadyPaidException`.
-5. The event `CREATE_PAYMENT` with the outcome is sent to Kafka (see "Kafka" below), also for a
+5. The event `PAYMENT_COMPLETED` with the outcome is sent to Kafka (see "Kafka" below), also for a
    `FAILED` payment. This step cannot undo the payment: a Kafka outage does not fail the
    request.
 
@@ -387,7 +387,7 @@ Known limits of the API:
 
 ## Kafka
 
-After a payment is saved, the service sends the event `CREATE_PAYMENT` to the topic
+After a payment is saved, the service sends the event `PAYMENT_COMPLETED` to the topic
 `payment-events`; the Order Service reads it and moves the order to `PAID` or `PAYMENT_FAILED`.
 
 | | |
@@ -399,7 +399,7 @@ After a payment is saved, the service sends the event `CREATE_PAYMENT` to the to
 ```json
 {
   "eventId": "4d1f8f3e-0c0b-3b52-9c7e-1f6a2d9b7a10",
-  "eventType": "CREATE_PAYMENT",
+  "eventType": "PAYMENT_COMPLETED",
   "paymentId": "65f0c0ffee0123456789abcd",
   "orderId": 5,
   "userId": 7,

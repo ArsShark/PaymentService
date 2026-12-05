@@ -24,10 +24,10 @@ public interface PaymentEventMapper {
    * Maps a payment that has an id (it must have been saved) to its event.
    *
    * @param payment a saved payment
-   * @return the event {@code CREATE_PAYMENT} of the payment
+   * @return the event {@code PAYMENT_COMPLETED} of the payment
    */
   @Mapping(target = "eventId", source = "id", qualifiedByName = "eventIdOf")
-  @Mapping(target = "eventType", constant = PaymentEvent.CREATE_PAYMENT)
+  @Mapping(target = "eventType", constant = PaymentEvent.PAYMENT_COMPLETED)
   @Mapping(target = "paymentId", source = "id")
   @Mapping(target = "amount", source = "paymentAmount", qualifiedByName = "amountText")
   @Mapping(target = "occurredAt", source = "timestamp")
@@ -39,7 +39,7 @@ public interface PaymentEventMapper {
    */
   @Named("eventIdOf")
   default UUID eventIdOf(String paymentId) {
-    String name = String.format("%s:%s", PaymentEvent.CREATE_PAYMENT, paymentId);
+    String name = String.format("%s:%s", PaymentEvent.PAYMENT_COMPLETED, paymentId);
     return UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8));
   }
 

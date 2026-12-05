@@ -41,7 +41,7 @@ class PaymentEventPublisherIntegrationTest extends AbstractIntegrationTest {
   private static final String CONTRACT = """
     {
       "eventId": "%s",
-      "eventType": "CREATE_PAYMENT",
+      "eventType": "PAYMENT_COMPLETED",
       "paymentId": "%s",
       "orderId": %d,
       "userId": 7,

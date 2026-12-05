@@ -51,7 +51,7 @@ class PaymentEventFlowIntegrationTest extends AbstractIntegrationTest {
    * always give the same id, and the readers may count on how it is made.
    */
   private static UUID eventIdOf(String paymentId) {
-    String name = String.format("CREATE_PAYMENT:%s", paymentId);
+    String name = String.format("PAYMENT_COMPLETED:%s", paymentId);
     return UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8));
   }
 
@@ -79,7 +79,7 @@ class PaymentEventFlowIntegrationTest extends AbstractIntegrationTest {
         "the Java type of the event must not travel with it"),
       () -> assertEquals(8, event.size(), "the fields of the contract and no others"),
       () -> assertEquals(eventIdOf(paymentId).toString(), event.get("eventId").asString()),
-      () -> assertEquals("CREATE_PAYMENT", event.get("eventType").asString()),
+      () -> assertEquals("PAYMENT_COMPLETED", event.get("eventType").asString()),
       () -> assertEquals(paymentId, event.get("paymentId").asString()),
       () -> assertEquals(orderId, event.get("orderId").asLong()),
       () -> assertEquals(ANNA, event.get("userId").asLong()),

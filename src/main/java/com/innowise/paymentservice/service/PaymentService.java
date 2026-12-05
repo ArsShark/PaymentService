@@ -65,10 +65,10 @@ public class PaymentService {
    * <p>Steps, in this order: (1) an order that is already paid is refused, so the random number
    * service is not asked and the refusal is the same whatever number it would have returned;
    * (2) the number; (3) the payment with the time of the clock, made after the number arrived;
-   * (4) the insert; (5) the event {@code CREATE_PAYMENT} with the outcome, for the Order Service.
-   * A failure in step 2 saves nothing and sends nothing. The check of step 1 is not a guarantee
-   * (two requests can pass it together), so the unique index of the database has the last word
-   * in step 4.
+   * (4) the insert; (5) the event {@code PAYMENT_COMPLETED} with the outcome, for the Order
+   * Service. A failure in step 2 saves nothing and sends nothing. The check of step 1 is not a
+   * guarantee (two requests can pass it together), so the unique index of the database has the
+   * last word in step 4.
    *
    * <p>Step 5 comes after the payment is saved and cannot undo it: the publisher never throws,
    * so a Kafka outage does not fail the request. The event is then lost and logged at ERROR

@@ -10,7 +10,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
 /**
- * Sends the event {@code CREATE_PAYMENT} of a saved payment to Kafka.
+ * Sends the event {@code PAYMENT_COMPLETED} of a saved payment to Kafka.
  *
  * <p>Saving the payment and sending its event are two steps in two systems and nothing makes them
  * one: MongoDB has no transaction here and Kafka cannot take part in one with it. The rule of
@@ -58,7 +58,7 @@ public class PaymentEventPublisher {
             logLost(payment, error);
           } else {
             LOGGER.info("Published {} of payment {} to partition {} at offset {}",
-              PaymentEvent.CREATE_PAYMENT, payment.getId(),
+              PaymentEvent.PAYMENT_COMPLETED, payment.getId(),
               result.getRecordMetadata().partition(), result.getRecordMetadata().offset());
           }
         });

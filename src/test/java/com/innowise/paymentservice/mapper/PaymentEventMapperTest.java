@@ -35,7 +35,7 @@ class PaymentEventMapperTest {
     PaymentEvent event = mapper.toEvent(payment(PAYMENT_ID, status, "24.5"));
 
     assertAll(
-      () -> assertEquals("CREATE_PAYMENT", event.eventType()),
+      () -> assertEquals("PAYMENT_COMPLETED", event.eventType()),
       () -> assertEquals(PAYMENT_ID, event.paymentId()),
       () -> assertEquals(5L, event.orderId()),
       () -> assertEquals(7L, event.userId()),

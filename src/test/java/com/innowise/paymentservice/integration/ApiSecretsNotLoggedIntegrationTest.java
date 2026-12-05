@@ -166,7 +166,7 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
       assertAll(
         () -> assertFalse(capture.lines().isEmpty(), "the run must have logged something"),
         () -> assertTrue(capture.contains("Created payment")),
-        () -> assertTrue(capture.contains("Published CREATE_PAYMENT of payment")),
+        () -> assertTrue(capture.contains("Published PAYMENT_COMPLETED of payment")),
         () -> assertTrue(capture.contains("Payment refused: order 708001 is already paid")),
         () -> assertTrue(capture.contains("Request rejected with status 404")),
         () -> assertTrue(capture.contains("Request rejected with status 409")),
