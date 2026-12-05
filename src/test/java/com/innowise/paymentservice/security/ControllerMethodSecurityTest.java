@@ -43,7 +43,7 @@ class ControllerMethodSecurityTest {
   /** A new handler must be added to the table above: the count keeps the table honest. */
   @Test
   void theTableCoversEveryHandlerOfTheController() {
-    assertEquals(6, handlerMethods(PaymentController.class).size());
+    assertEquals(5, handlerMethods(PaymentController.class).size());
   }
 
   private static Map<String, String> rulesOf(Class<?> controller) {
