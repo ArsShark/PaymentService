@@ -1,5 +1,6 @@
 package com.innowise.paymentservice.service;
 
+import com.innowise.paymentservice.client.RandomNumberClient;
 import com.innowise.paymentservice.entity.Payment;
 import com.innowise.paymentservice.entity.PaymentStatus;
 import com.innowise.paymentservice.exception.RandomNumberTimeoutException;

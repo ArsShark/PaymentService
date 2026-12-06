@@ -1,6 +1,7 @@
 package com.innowise.paymentservice.repository;
 
 import com.innowise.paymentservice.entity.Payment;
+import com.innowise.paymentservice.entity.PaymentStatus;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
