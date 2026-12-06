@@ -10,6 +10,12 @@ spring:
     username: ${MONGO_USERNAME}
     password: ${MONGO_PASSWORD}
     authentication-database: ${MONGO_AUTH_DB:admin}
+  task:
+    scheduling:
+      pool:
+        # One thread completes the pending payments, the other sends their events, so a slow
+        # random number service does not hold the events back.
+        size: 2
   data:
     web:
       pageable:

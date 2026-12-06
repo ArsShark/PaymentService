@@ -53,7 +53,9 @@ import org.springframework.test.web.servlet.result.MockMvcResultMatchers;
  * Kafka is never emptied: a test that reads it looks for the records of its own key.
  */
 @Tag("integration")
-@SpringBootTest
+// The background steps of the payments run only when a test calls them (PaymentProcessor), so no
+// test depends on a timer.
+@SpringBootTest(properties = "app.jobs.enabled=false")
 @AutoConfigureMockMvc
 @Import({TestcontainersConfiguration.class, TestClockConfiguration.class,
   TestSecurityConfiguration.class})
