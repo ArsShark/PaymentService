@@ -30,7 +30,7 @@ class SmokeIntegrationTest extends AbstractIntegrationTest {
       .into(new ArrayList<>()).size();
     assertAll(
       () -> assertEquals(0, mongoTemplate.getCollection(PAYMENTS).countDocuments()),
-      // The index of _id and the four of the change unit.
-      () -> assertEquals(5, indexes));
+      // The index of _id, the four of the first unit and the index of the outbox.
+      () -> assertEquals(6, indexes));
   }
 }

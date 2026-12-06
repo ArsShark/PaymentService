@@ -7,8 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.innowise.paymentservice.migration.AllowPendingPayments;
 import com.innowise.paymentservice.migration.CreatePaymentsCollection;
 import com.innowise.paymentservice.migration.CreatePaymentsIndexes;
+import com.innowise.paymentservice.migration.CreateUnpublishedIndex;
 import com.innowise.paymentservice.entity.Payment;
 import com.innowise.paymentservice.entity.PaymentStatus;
 import com.mongodb.MongoWriteException;
@@ -133,21 +135,25 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
   }
 
   @Test
-  void theChangeUnitsAreRecordedAndRunningThemAgainChangesNothing() {
-    Document filter = new Document("changeId",
-      new Document("$in", List.of("create-payments-collection", "create-payments-indexes")));
+  void theChangeUnitsAreRecordedAndRunningTheWholeSequenceAgainChangesNothing() {
+    Document filter = new Document("changeId", new Document("$in", List.of(
+      "create-payments-collection", "create-payments-indexes", "allow-pending-payments",
+      "create-unpublished-index")));
     long recorded = mongoTemplate.getCollection("mongockChangeLog").countDocuments(filter);
     Set<String> indexNames = indexesByName().keySet();
     Document validator = validatorOfTheCollection();
 
     // The upgrade path: a collection that exists (it was created by Liquibase before) is
-    // changed in place, never created again.
+    // changed in place, never created again. The units run in their order: the last validator
+    // is the one of unit 003, so running 001 alone would put an older one back.
     new CreatePaymentsCollection().execute(mongoTemplate);
     new CreatePaymentsIndexes().execute(mongoTemplate);
+    new AllowPendingPayments().execute(mongoTemplate);
+    new CreateUnpublishedIndex().execute(mongoTemplate);
 
     assertAll(
       // One entry per change unit; the entries of Mongock itself have other ids.
-      () -> assertEquals(2, recorded),
+      () -> assertEquals(4, recorded),
       () -> assertEquals(indexNames, indexesByName().keySet()),
       () -> assertEquals(validator, validatorOfTheCollection()));
   }
