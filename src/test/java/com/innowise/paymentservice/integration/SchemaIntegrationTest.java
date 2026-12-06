@@ -3,6 +3,7 @@ package com.innowise.paymentservice.integration;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -97,13 +98,27 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
     assertAll(
       () -> assertEquals(Set.of("_id_", "idx_payments_user_id_timestamp",
         "idx_payments_order_id_timestamp", "idx_payments_status_timestamp",
-        "uq_payments_order_id_success"), indexes.keySet()),
+        "uq_payments_order_id_success", "idx_payments_unpublished"), indexes.keySet()),
       () -> assertEquals(new Document("user_id", 1).append("timestamp", -1),
         indexes.get("idx_payments_user_id_timestamp").get("key")),
       () -> assertEquals(new Document("order_id", 1).append("timestamp", -1),
         indexes.get("idx_payments_order_id_timestamp").get("key")),
       () -> assertEquals(new Document("status", 1).append("timestamp", -1),
-        indexes.get("idx_payments_status_timestamp").get("key")));
+        indexes.get("idx_payments_status_timestamp").get("key")),
+      () -> assertEquals(new Document("timestamp", 1),
+        indexes.get("idx_payments_unpublished").get("key")));
+  }
+
+  /** The outbox index holds only the payments whose event is not sent: it stays small. */
+  @Test
+  void theOutboxIndexIsPartialAndCoversOnlyPaymentsWhoseEventIsNotSent() {
+    Document index = indexesByName().get("idx_payments_unpublished");
+
+    assertAll(
+      () -> assertNotNull(index),
+      () -> assertEquals(new Document("event_published", false),
+        index.get("partialFilterExpression")),
+      () -> assertNull(index.get("unique")));
   }
 
   @Test
@@ -213,6 +228,17 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
     assertEquals(1, payments().countDocuments());
   }
 
+  /** A payment is accepted as PENDING, and gets the two fields of its life when it is completed. */
+  @Test
+  void theValidatorAcceptsAPendingPaymentAndACompletedOneWithTheOutboxFields() {
+    payments().insertOne(validDocument().append("status", "PENDING")
+      .append("event_published", false));
+    payments().insertOne(document(2L, "SUCCESS").append("event_published", true)
+      .append("completed_at", new Date()));
+
+    assertEquals(2, payments().countDocuments());
+  }
+
   @ParameterizedTest(name = "{0}")
   @MethodSource("invalidDocuments")
   void theValidatorRefusesADocumentOfAnotherShape(String description, Document invalid) {
@@ -232,7 +258,11 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
         validDocument().append("payment_amount", decimal("0.00"))),
       Arguments.of("the amount is negative",
         validDocument().append("payment_amount", decimal("-1.00"))),
-      Arguments.of("the status is unknown", validDocument().append("status", "PENDING")),
+      Arguments.of("the status is unknown", validDocument().append("status", "REFUNDED")),
+      Arguments.of("the outbox flag is a string",
+        validDocument().append("event_published", "false")),
+      Arguments.of("the completion time is a string",
+        validDocument().append("completed_at", "2026-11-13T10:00:00Z")),
       Arguments.of("the order id is an int32", validDocument().append("order_id", 1)),
       Arguments.of("the timestamp is a string",
         validDocument().append("timestamp", "2026-11-13T10:00:00Z")),

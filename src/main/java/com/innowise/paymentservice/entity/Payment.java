@@ -16,9 +16,12 @@ import org.springframework.data.mongodb.core.mapping.FieldType;
 /**
  * A payment of an order: a document of the collection {@code payments}.
  *
- * <p>A payment is a record of what happened, so it never changes after it is created: there are
- * no setters. The id is the {@code _id} of the document, an {@code ObjectId} that MongoDB
- * generates when the payment is saved; in Java it is its 24-character hexadecimal string. The
+ * <p>A payment is a record of what happened: there are no setters. The only change in its life is
+ * the one from {@code PENDING} to {@code SUCCESS} or {@code FAILED}, which the data access makes
+ * with one conditional update ({@code PaymentQueries#complete}).
+ *
+ * <p>The id is the {@code _id} of the document, an {@code ObjectId} that MongoDB generates when
+ * the payment is saved; in Java it is its 24-character hexadecimal string. The
  * field names of the document follow the task (snake_case); the types are fixed by the
  * validator of the collection: {@code order_id} and {@code user_id} are int64,
  * {@code payment_amount} is Decimal128.
@@ -47,6 +50,18 @@ public class Payment {
   /** When the payment was made. MongoDB keeps milliseconds, so the constructor cuts the rest. */
   private Instant timestamp;
 
+  /** When the payment got its final status; {@code null} while it is pending (and for old ones). */
+  @Field("completed_at")
+  private Instant completedAt;
+
+  /**
+   * The outbox flag: {@code false} until the event of the final status is sent to the Order
+   * Service, {@code true} after. {@code null} for a payment made before the flag existed, which
+   * is never sent again.
+   */
+  @Field("event_published")
+  private Boolean eventPublished;
+
   /**
    * Stored as Decimal128, so MongoDB can add the amounts up exactly. Always has exactly two
    * decimal places (see {@link #AMOUNT_SCALE}), so every sum of amounts has them too.
@@ -72,6 +87,24 @@ public class Payment {
     this.status = Objects.requireNonNull(status, "status");
     this.timestamp = Objects.requireNonNull(timestamp, "timestamp").truncatedTo(ChronoUnit.MILLIS);
     this.paymentAmount = toAmountScale(Objects.requireNonNull(paymentAmount, "paymentAmount"));
+  }
+
+  /**
+   * Creates a payment that is accepted and waits for its outcome: the status is
+   * {@code PENDING} and the event is not sent yet.
+   *
+   * @param orderId the id of the order
+   * @param userId the id of the payer
+   * @param timestamp when the payment was accepted
+   * @param paymentAmount the amount, see the constructor
+   * @return a payment that is not saved yet
+   */
+  public static Payment pending(long orderId, long userId, Instant timestamp,
+                                BigDecimal paymentAmount) {
+    Payment payment = new Payment(orderId, userId, PaymentStatus.PENDING, timestamp,
+      paymentAmount);
+    payment.eventPublished = false;
+    return payment;
   }
 
   /**
