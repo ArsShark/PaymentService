@@ -161,7 +161,7 @@ jobs:
         run: |
           status=000
           for attempt in $(seq 1 60); do
-            status=$(curl --silent --output response.json --write-out '%{http_code}' http://localhost:8084/api/payments/my || true)
+            status=$(curl --silent --output response.json --write-out '%{http_code}' http://localhost:8084/api/payments || true)
             if [ "$status" = "401" ]; then
               break
             fi
