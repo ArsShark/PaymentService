@@ -65,7 +65,7 @@ class PaymentAccessMatrixTest {
   private static final String BODY = "{\"orderId\": 5, \"amount\": 24.00}";
 
   private static final int OK = 200;
-  private static final int CREATED = 201;
+  private static final int ACCEPTED = 202;
   private static final int UNAUTHORIZED = 401;
   private static final int FORBIDDEN = 403;
 
@@ -98,7 +98,7 @@ class PaymentAccessMatrixTest {
     return Stream.of(
       new Row("POST /api/payments", () -> post("/api/payments")
         .contentType(MediaType.APPLICATION_JSON).content(BODY),
-        UNAUTHORIZED, CREATED, CREATED, FORBIDDEN),
+        UNAUTHORIZED, ACCEPTED, ACCEPTED, FORBIDDEN),
       // A user lists his own payments (the filter of the payer is his token); an admin all.
       new Row("GET /api/payments", () -> get("/api/payments"),
         UNAUTHORIZED, OK, OK, OK),

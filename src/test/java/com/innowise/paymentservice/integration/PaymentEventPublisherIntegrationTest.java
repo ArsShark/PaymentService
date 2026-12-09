@@ -68,12 +68,12 @@ class PaymentEventPublisherIntegrationTest extends AbstractIntegrationTest {
   }
 
   @ParameterizedTest
-  @EnumSource(PaymentStatus.class)
+  @EnumSource(value = PaymentStatus.class, names = {"SUCCESS", "FAILED"})
   void theRecordInTheTopicIsTheContractOfTheEvent(PaymentStatus status) {
     long orderId = 910_000L + status.ordinal();
     Payment saved = savedPayment(orderId, status);
 
-    publisher.publish(saved);
+    assertTrue(publisher.deliver(saved), "the broker must confirm the record");
 
     List<ConsumerRecord<String, String>> records = KafkaTestReader.readByKey(
       kafkaBootstrapServers, KafkaTopics.PAYMENT_EVENTS, String.valueOf(orderId), 1, WAIT);
@@ -93,8 +93,8 @@ class PaymentEventPublisherIntegrationTest extends AbstractIntegrationTest {
   @Test
   void theEventsOfOneOrderGoToOnePartitionInTheOrderTheyWereSent() {
     long orderId = 910_100L;
-    publisher.publish(savedPayment(orderId, PaymentStatus.FAILED));
-    publisher.publish(savedPayment(orderId, PaymentStatus.SUCCESS));
+    assertTrue(publisher.deliver(savedPayment(orderId, PaymentStatus.FAILED)));
+    assertTrue(publisher.deliver(savedPayment(orderId, PaymentStatus.SUCCESS)));
 
     List<ConsumerRecord<String, String>> records = KafkaTestReader.readByKey(
       kafkaBootstrapServers, KafkaTopics.PAYMENT_EVENTS, String.valueOf(orderId), 2, WAIT);

@@ -13,6 +13,7 @@ import static com.innowise.paymentservice.integration.PaymentApiSupport.pay;
 import static com.innowise.paymentservice.integration.PaymentTestData.payment;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -22,8 +23,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.github.tomakehurst.wiremock.http.Fault;
 import com.innowise.paymentservice.config.RandomApiProperties;
 import com.innowise.paymentservice.entity.PaymentStatus;
-import com.innowise.paymentservice.exception.RandomNumberTimeoutException;
-import com.innowise.paymentservice.exception.RandomNumberUnavailableException;
 import com.innowise.paymentservice.repository.PaymentRepository;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -43,9 +42,11 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MvcResult;
 
 /**
- * A payment from the HTTP request to the document in a real MongoDB, with the random number
- * service played by WireMock ({@link RandomApiStub}): the outcome that the number decides, what
- * is stored, and what every refusal leaves behind (nothing).
+ * A payment from the HTTP request to the document in a real MongoDB, in its two steps: the
+ * request ACCEPTS it (202, status PENDING, nothing is asked of the random number service), and
+ * the processor COMPLETES it later (the random number service played by WireMock, see
+ * {@link RandomApiStub}). The tests call the processor themselves ({@link #completePending()}),
+ * because the timers are off in the tests.
  *
  * <p>The events on Kafka are in {@code PaymentEventFlowIntegrationTest}; here only the timeout
  * test also looks at the topic. Every test that needs the topic uses an order id of its own,
@@ -79,17 +80,26 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
       .first();
   }
 
+  /** Accepts a payment of Anna and checks the answer; the outcome is not known yet. */
+  private String accept(long orderId, String amount) throws Exception {
+    MvcResult result = mockMvc.perform(pay(anna(), orderId, amount)).andExpectAll(
+      status().isAccepted(),
+      jsonPath("$.status").value("PENDING")).andReturn();
+    return idOf(result);
+  }
+
   @Test
-  void anEvenNumberIsASuccessfulPaymentStoredWithTheTimeOfTheClock() throws Exception {
+  void aPaymentIsAcceptedAsPendingAndStoredWithTheTimeOfTheClockAndNoCallToTheService()
+    throws Exception {
     Instant now = Instant.parse("2026-11-19T12:34:56.789Z");
     clock.set(now);
     RandomApiStub.answersWith(42);
 
     MvcResult result = mockMvc.perform(pay(anna(), 701_001, "24.00")).andExpectAll(
-      status().isCreated(),
+      status().isAccepted(),
       jsonPath("$.orderId").value(701_001),
       jsonPath("$.userId").value(ANNA),
-      jsonPath("$.status").value("SUCCESS"),
+      jsonPath("$.status").value("PENDING"),
       jsonPath("$.timestamp").value("2026-11-19T12:34:56.789Z"),
       jsonPath("$.amount").value(24.00)).andReturn();
 
@@ -99,13 +109,53 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
       () -> assertTrue(id.matches("[0-9a-f]{24}"), id),
       () -> assertEquals(String.format("http://localhost/api/payments/%s", id),
         result.getResponse().getHeader(HttpHeaders.LOCATION)),
-      () -> assertEquals(1, RandomApiStub.requestCount()),
+      // The request did not wait for the random number service and did not ask it at all.
+      () -> assertEquals(0, RandomApiStub.requestCount()),
       () -> assertEquals(1, storedPayments()),
       () -> assertEquals(701_001L, stored.get("order_id")),
       () -> assertEquals(ANNA, stored.get("user_id")),
-      () -> assertEquals("SUCCESS", stored.get("status")),
+      () -> assertEquals("PENDING", stored.get("status")),
       () -> assertEquals(Date.from(now), stored.get("timestamp")),
+      () -> assertEquals(Boolean.FALSE, stored.get("event_published")),
+      () -> assertFalse(stored.containsKey("completed_at")),
       () -> assertEquals(new Decimal128(new BigDecimal("24.00")), stored.get("payment_amount")));
+  }
+
+  @Test
+  void aPendingPaymentCanBeReadBackAndItsEventIsNotInTheOutboxYet() throws Exception {
+    String id = accept(701_050, "24.00");
+
+    mockMvc.perform(get(String.format("/api/payments/%s", id))
+        .header(HttpHeaders.AUTHORIZATION, bearer(anna())))
+      .andExpectAll(status().isOk(), jsonPath("$.status").value("PENDING"));
+
+    assertTrue(paymentRepository.findUnpublished(10).isEmpty());
+  }
+
+  @Test
+  void completingGivesAnEvenNumberTheStatusSuccessWithTheTimeOfTheCompletion() throws Exception {
+    Instant accepted = Instant.parse("2026-11-19T12:34:56.789Z");
+    clock.set(accepted);
+    RandomApiStub.answersWith(42);
+    String id = accept(701_060, "24.00");
+    clock.set(accepted.plusSeconds(5));
+
+    int completed = completePending();
+    Document stored = storedPayment(id);
+
+    assertAll(
+      () -> assertEquals(1, completed),
+      () -> assertEquals(1, RandomApiStub.requestCount()),
+      () -> assertEquals("SUCCESS", stored.get("status")),
+      // The time of the payment is the time of the request; the completion has its own time.
+      () -> assertEquals(Date.from(accepted), stored.get("timestamp")),
+      () -> assertEquals(Date.from(accepted.plusSeconds(5)), stored.get("completed_at")),
+      // The event waits in the outbox until the relay sends it.
+      () -> assertEquals(Boolean.FALSE, stored.get("event_published")),
+      () -> assertEquals(1, paymentRepository.findUnpublished(10).size()));
+    mockMvc.perform(get(String.format("/api/payments/%s", id))
+        .header(HttpHeaders.AUTHORIZATION, bearer(anna())))
+      .andExpectAll(status().isOk(), jsonPath("$.status").value("SUCCESS"));
   }
 
   /** Odd means FAILED, also below zero, where {@code number % 2} is -1 and not 1. */
@@ -122,16 +172,14 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
   void theParityOfTheNumberDecidesTheOutcome(long number, PaymentStatus expected)
     throws Exception {
     RandomApiStub.answersWith(number);
+    String id = accept(701_100, "10.50");
 
-    MvcResult result = mockMvc.perform(pay(anna(), 701_100, "10.50")).andExpectAll(
-      status().isCreated(),
-      jsonPath("$.status").value(expected.name()),
-      jsonPath("$.amount").value(10.50)).andReturn();
+    completePending();
 
     assertAll(
       () -> assertEquals(1, RandomApiStub.requestCount()),
       () -> assertEquals(1, storedPayments()),
-      () -> assertEquals(expected.name(), storedPayment(idOf(result)).get("status")));
+      () -> assertEquals(expected.name(), storedPayment(id).get("status")));
   }
 
   /** A failed payment is data, not an error: it is stored, and the order may be paid again. */
@@ -139,10 +187,10 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
   void aFailedPaymentLeavesTheOrderOpenForANewTryThatMayPayItOnce() throws Exception {
     RandomApiStub.answersInOrder(0, 3, 4, 6);
 
-    mockMvc.perform(pay(anna(), 701_200, "24.00"))
-      .andExpectAll(status().isCreated(), jsonPath("$.status").value("FAILED"));
-    mockMvc.perform(pay(anna(), 701_200, "24.00"))
-      .andExpectAll(status().isCreated(), jsonPath("$.status").value("SUCCESS"));
+    accept(701_200, "24.00");
+    completePending();
+    accept(701_200, "24.00");
+    completePending();
     MvcResult third = mockMvc.perform(pay(anna(), 701_200, "24.00"))
       .andExpect(status().isConflict()).andReturn();
 
@@ -155,12 +203,9 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
         .countDocuments(new Document("order_id", 701_200L).append("status", "FAILED"))));
   }
 
-  /**
-   * A paid order is refused BEFORE the random number service is asked: the answer is always the
-   * same 409, whatever number would have come, and the quota of the service is not used.
-   */
+  /** A paid order is refused at once: the answer is always the same 409. */
   @Test
-  void anOrderThatIsAlreadyPaidIsRefusedWithoutAskingTheRandomNumberService() throws Exception {
+  void anOrderThatIsAlreadyPaidIsRefusedAtOnceAndNothingIsSaved() throws Exception {
     paymentRepository.insert(payment(701_300, BORIS, PaymentStatus.SUCCESS));
     RandomApiStub.answersWith(2);
 
@@ -171,6 +216,27 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
       () -> assertEquals("Order 701300 is already paid", detailOf(result.getResponse())),
       () -> assertEquals(0, RandomApiStub.requestCount()),
       () -> assertEquals(1, storedPaymentsOf(701_300)));
+  }
+
+  /**
+   * Two payments of one order are accepted together (the check "is it paid" passes for both).
+   * Both numbers are even, but the unique index of the successful payments lets only the first
+   * {@code SUCCESS} in: the other payment is completed as {@code FAILED}.
+   */
+  @Test
+  void ofTwoPaymentsAcceptedTogetherOnlyTheFirstSucceeds() throws Exception {
+    RandomApiStub.answersWith(2);
+    String first = accept(701_350, "24.00");
+    String second = accept(701_350, "24.00");
+
+    int completed = completePending();
+
+    assertAll(
+      () -> assertEquals(2, completed),
+      () -> assertEquals("SUCCESS", storedPayment(first).get("status")),
+      () -> assertEquals("FAILED", storedPayment(second).get("status")),
+      () -> assertEquals(1, mongoTemplate.getCollection(PAYMENTS)
+        .countDocuments(new Document("order_id", 701_350L).append("status", "SUCCESS"))));
   }
 
   static Stream<Arguments> failuresOfTheRandomNumberService() {
@@ -187,22 +253,30 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
         (Runnable) () -> RandomApiStub.answersWithFault(Fault.MALFORMED_RESPONSE_CHUNK)));
   }
 
-  @ParameterizedTest(name = "{0} is a 502 and saves nothing")
+  /**
+   * A random number service that cannot give a number is not a declined payment: the payment is
+   * accepted, stays PENDING, and is completed when the service is back.
+   */
+  @ParameterizedTest(name = "{0} leaves the payment pending")
   @MethodSource("failuresOfTheRandomNumberService")
-  void aRandomNumberServiceThatCannotGiveANumberIsA502AndNothingIsSaved(String name,
+  void aRandomNumberServiceThatCannotGiveANumberLeavesThePaymentPendingForALaterTry(String name,
     Runnable stub) throws Exception {
     stub.run();
+    String id = accept(701_400, "24.00");
 
-    MvcResult result = mockMvc.perform(pay(anna(), 701_400, "24.00"))
-      .andExpectAll(status().isBadGateway(), problemJson()).andReturn();
+    int whileDown = completePending();
+    Document stillPending = storedPayment(id);
+    RandomApiStub.answersWith(2);
+    int afterwards = completePending();
 
     assertAll(
-      () -> assertEquals(RandomNumberUnavailableException.MESSAGE,
-        detailOf(result.getResponse())),
+      () -> assertEquals(0, whileDown),
       // The HTTP client may send a request again when a pooled connection was closed, so the
-      // service may have seen it twice; what matters is that it was asked and nothing was saved.
-      () -> assertTrue(RandomApiStub.requestCount() >= 1),
-      () -> assertEquals(0, storedPayments()));
+      // service may have seen it twice; what matters is that it was asked and nothing changed.
+      () -> assertEquals("PENDING", stillPending.get("status")),
+      () -> assertFalse(stillPending.containsKey("completed_at")),
+      () -> assertEquals(1, afterwards),
+      () -> assertEquals("SUCCESS", storedPayment(id).get("status")));
   }
 
   /**
@@ -211,18 +285,19 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
    * price of using the real timeout instead of a special setting of the shared context.
    */
   @Test
-  void aRandomNumberServiceThatDoesNotAnswerInTimeIsA504AndNothingIsSavedOrSent()
+  void aRandomNumberServiceThatDoesNotAnswerInTimeLeavesThePaymentPendingAndSendsNothing()
     throws Exception {
     assertTrue(randomApiProperties.readTimeout().toMillis() < STUCK_MILLIS - 1000,
       "the stub must hold the answer clearly longer than the read timeout of the client");
     RandomApiStub.answersAfter(2, STUCK_MILLIS);
+    String id = accept(701_500, "24.00");
 
-    MvcResult result = mockMvc.perform(pay(anna(), 701_500, "24.00"))
-      .andExpectAll(status().isGatewayTimeout(), problemJson()).andReturn();
+    int completed = completePending();
+    sendEvents();
 
     assertAll(
-      () -> assertEquals(RandomNumberTimeoutException.MESSAGE, detailOf(result.getResponse())),
-      () -> assertEquals(0, storedPayments()),
+      () -> assertEquals(0, completed),
+      () -> assertEquals("PENDING", storedPayment(id).get("status")),
       () -> assertEquals(0, publishedEventsOf(701_500).size()));
   }
 
@@ -245,8 +320,7 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
 
   @ParameterizedTest(name = "{0} is a 400 and nothing happens")
   @MethodSource("invalidBodies")
-  void anInvalidBodyIsA400ThatNeverReachesTheRandomNumberService(String name, String body)
-    throws Exception {
+  void anInvalidBodyIsA400AndNothingIsSaved(String name, String body) throws Exception {
     RandomApiStub.answersWith(2);
 
     mockMvc.perform(json(post("/api/payments")
@@ -259,7 +333,7 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
   }
 
   @Test
-  void aBodyThatIsNotJsonIsA415ThatNeverReachesTheRandomNumberService() throws Exception {
+  void aBodyThatIsNotJsonIsA415AndNothingIsSaved() throws Exception {
     RandomApiStub.answersWith(2);
 
     mockMvc.perform(post("/api/payments")
@@ -281,40 +355,40 @@ class PaymentApiIntegrationTest extends AbstractIntegrationTest {
       {"orderId": 701600, "amount": 24.00, "userId": 99, "status": "SUCCESS", "id": "x",
        "timestamp": "2020-01-01T00:00:00Z"}""";
 
-    mockMvc.perform(json(post("/api/payments")
+    MvcResult result = mockMvc.perform(json(post("/api/payments")
         .header(HttpHeaders.AUTHORIZATION, bearer(anna())), body))
       .andExpectAll(
-        status().isCreated(),
+        status().isAccepted(),
         jsonPath("$.userId").value(ANNA),
-        jsonPath("$.status").value("FAILED"),
-        jsonPath("$.timestamp").value("2026-11-19T10:00:00Z"));
+        jsonPath("$.status").value("PENDING"),
+        jsonPath("$.timestamp").value("2026-11-19T10:00:00Z")).andReturn();
+    completePending();
+
+    // The number 3 is odd: the status comes from the random number service and nowhere else.
+    assertEquals("FAILED", storedPayment(idOf(result)).get("status"));
   }
 
   @Test
   void anAdminWithAProfilePaysAsHimself() throws Exception {
-    RandomApiStub.answersWith(2);
-
     mockMvc.perform(pay(boss(), 701_700, "24.00")).andExpectAll(
-      status().isCreated(),
+      status().isAccepted(),
       jsonPath("$.userId").value(BOSS),
-      jsonPath("$.status").value("SUCCESS"));
+      jsonPath("$.status").value("PENDING"));
   }
 
   /** The whole story of two payments as the payer and the admin read it back. */
   @Test
   void whatWasPaidIsReadBackAndTotalledForThePayerAndForTheAdmin() throws Exception {
     RandomApiStub.answersInOrder(0, 2, 3);
-    MvcResult paid = mockMvc.perform(pay(anna(), 701_801, "24.00"))
-      .andExpect(status().isCreated()).andReturn();
-    mockMvc.perform(pay(anna(), 701_802, "10.50"))
-      .andExpectAll(status().isCreated(), jsonPath("$.status").value("FAILED"));
-    String id = idOf(paid);
+    String paid = accept(701_801, "24.00");
+    accept(701_802, "10.50");
+    completePending();
     String period = "from=2026-11-19T00:00:00Z&before=2026-11-20T00:00:00Z";
 
-    mockMvc.perform(get(String.format("/api/payments/%s", id))
+    mockMvc.perform(get(String.format("/api/payments/%s", paid))
         .header(HttpHeaders.AUTHORIZATION, bearer(anna())))
       .andExpectAll(status().isOk(), jsonPath("$.status").value("SUCCESS"));
-    mockMvc.perform(get(String.format("/api/payments/%s", id))
+    mockMvc.perform(get(String.format("/api/payments/%s", paid))
         .header(HttpHeaders.AUTHORIZATION, bearer(boris())))
       .andExpectAll(status().isNotFound(), jsonPath("$.detail").value("Payment not found"));
     mockMvc.perform(get("/api/payments").header(HttpHeaders.AUTHORIZATION, bearer(anna())))

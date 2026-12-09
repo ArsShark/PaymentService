@@ -103,15 +103,16 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
       .apply(springSecurity()).build();
 
     try (LogCapture capture = LogCapture.attach()) {
-      // Successes: a paid and a failed payment of two users, an admin who pays as himself, and
-      // every kind of reading.
-      RandomApiStub.answersWith(2);
+      // Successes: a paid and a failed payment of two users, an admin who pays as himself, their
+      // completion and their events, and every kind of reading. The numbers come in the order
+      // of the payments: even, odd, even.
+      RandomApiStub.answersInOrder(0, 2, 3, 2);
       MvcResult paid = mockMvc.perform(pay(anna, 708_001, "24.00"))
-        .andExpect(status().isCreated()).andReturn();
-      RandomApiStub.answersWith(3);
-      mockMvc.perform(pay(boris, 708_002, "10.50")).andExpect(status().isCreated());
-      RandomApiStub.answersWith(2);
-      mockMvc.perform(pay(boss, 708_003, "5.00")).andExpect(status().isCreated());
+        .andExpect(status().isAccepted()).andReturn();
+      mockMvc.perform(pay(boris, 708_002, "10.50")).andExpect(status().isAccepted());
+      mockMvc.perform(pay(boss, 708_003, "5.00")).andExpect(status().isAccepted());
+      completePending();
+      sendEvents();
       String id = idOf(paid);
       mockMvc.perform(as(get("/api/payments/{id}", id), anna)).andExpect(status().isOk());
       mockMvc.perform(as(get("/api/payments"), anna)).andExpect(status().isOk());
@@ -153,21 +154,22 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
       }
 
       // The troubles of the random number service: an error status, a broken connection and an
-      // answer that does not come in time.
+      // answer that does not come in time. The payment is accepted and stays pending; every
+      // round of the processor meets the same payment again.
+      mockMvc.perform(pay(anna, 708_006, "24.00")).andExpect(status().isAccepted());
       RandomApiStub.answersWithStatus(503);
-      mockMvc.perform(pay(anna, 708_006, "24.00")).andExpect(status().isBadGateway());
+      completePending();
       RandomApiStub.answersWithFault(Fault.CONNECTION_RESET_BY_PEER);
-      mockMvc.perform(pay(anna, 708_007, "24.00")).andExpect(status().isBadGateway());
+      completePending();
       RandomApiStub.answersAfter(2, 8000);
-      mockMvc.perform(pay(anna, 708_008, "24.00")).andExpect(status().isGatewayTimeout());
-
-      // The events are sent in the background: let every send finish, then look at the log.
-      kafkaTemplate.flush();
+      completePending();
 
       assertAll(
         () -> assertFalse(capture.lines().isEmpty(), "the run must have logged something"),
-        () -> assertTrue(capture.contains("Created payment")),
-        () -> assertTrue(capture.contains("Published PAYMENT_COMPLETED of payment")),
+        () -> assertTrue(capture.contains("Accepted payment")),
+        () -> assertTrue(capture.contains("of order 708001 is SUCCESS")),
+        () -> assertTrue(capture.contains("of order 708002 is FAILED")),
+        () -> assertTrue(capture.contains("Delivered PAYMENT_COMPLETED of payment")),
         () -> assertTrue(capture.contains("Payment refused: order 708001 is already paid")),
         () -> assertTrue(capture.contains("Request rejected with status 404")),
         () -> assertTrue(capture.contains("Request rejected with status 409")),
@@ -176,8 +178,7 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
         () -> assertTrue(capture.contains("The random number service answered with status 503")),
         () -> assertTrue(capture.contains("The call to the random number service failed (")),
         () -> assertTrue(capture.contains("The call to the random number service ran out of")),
-        () -> assertTrue(capture.contains("Request failed with status 502")),
-        () -> assertTrue(capture.contains("Request failed with status 504")));
+        () -> assertTrue(capture.contains("stays pending")));
       secrets.forEach((name, secret) -> assertFalse(capture.contains(secret),
         String.format("%s must not be logged", name)));
     }

@@ -121,39 +121,26 @@ class PaymentControllerTest {
   // ---- create
 
   @Test
-  void createReturns201WithLocationBodyAndThePayerFromTheToken() throws Exception {
+  void createReturns202WithLocationAndAPendingPaymentOfThePayerFromTheToken() throws Exception {
     when(paymentService.create(eq(BUYER), any(PaymentRequest.class)))
-      .thenReturn(payment(PaymentStatus.SUCCESS));
+      .thenReturn(payment(PaymentStatus.PENDING));
 
     mockMvc.perform(post("/api/payments").with(user())
       .contentType(MediaType.APPLICATION_JSON)
       .content(VALID_PAYMENT_JSON)).andExpectAll(
-      status().isCreated(),
+      status().isAccepted(),
       header().string(HttpHeaders.LOCATION,
         String.format("http://localhost/api/payments/%s", PAYMENT_ID)),
       jsonPath("$.id").value(PAYMENT_ID),
       jsonPath("$.orderId").value(5),
       jsonPath("$.userId").value(7),
-      jsonPath("$.status").value("SUCCESS"),
+      jsonPath("$.status").value("PENDING"),
       jsonPath("$.timestamp").value(NOW.toString()),
       jsonPath("$.amount").value(24.00));
 
     ArgumentCaptor<PaymentRequest> request = ArgumentCaptor.forClass(PaymentRequest.class);
     verify(paymentService).create(eq(BUYER), request.capture());
     assertEquals(new PaymentRequest(5L, new BigDecimal("24.00")), request.getValue());
-  }
-
-  /** A declined payment is still a created record: the outcome is data, not an error. */
-  @Test
-  void createReturns201AlsoForAFailedPayment() throws Exception {
-    when(paymentService.create(eq(BUYER), any(PaymentRequest.class)))
-      .thenReturn(payment(PaymentStatus.FAILED));
-
-    mockMvc.perform(post("/api/payments").with(user())
-      .contentType(MediaType.APPLICATION_JSON)
-      .content(VALID_PAYMENT_JSON)).andExpectAll(
-      status().isCreated(),
-      jsonPath("$.status").value("FAILED"));
   }
 
   /** The body has no payer or outcome: fields that a client adds are not used. */
@@ -167,7 +154,7 @@ class PaymentControllerTest {
       """;
 
     mockMvc.perform(post("/api/payments").with(user())
-      .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isCreated());
+      .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isAccepted());
 
     verify(paymentService).create(eq(BUYER), eq(new PaymentRequest(5L, new BigDecimal("24.00"))));
   }
@@ -179,7 +166,7 @@ class PaymentControllerTest {
 
     mockMvc.perform(post("/api/payments").with(admin())
       .contentType(MediaType.APPLICATION_JSON)
-      .content(VALID_PAYMENT_JSON)).andExpect(status().isCreated());
+      .content(VALID_PAYMENT_JSON)).andExpect(status().isAccepted());
 
     verify(paymentService).create(eq(new Caller(1L, true)), any(PaymentRequest.class));
   }

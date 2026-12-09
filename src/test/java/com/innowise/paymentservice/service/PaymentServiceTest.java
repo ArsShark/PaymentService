@@ -3,18 +3,14 @@ package com.innowise.paymentservice.service;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.innowise.paymentservice.TestPayments;
-import com.innowise.paymentservice.client.RandomNumberClient;
 import com.innowise.paymentservice.dto.request.PaymentRequest;
 import com.innowise.paymentservice.dto.response.PaymentResponse;
 import com.innowise.paymentservice.dto.response.PaymentTotalResponse;
@@ -23,10 +19,7 @@ import com.innowise.paymentservice.entity.PaymentStatus;
 import com.innowise.paymentservice.exception.InvalidPeriodException;
 import com.innowise.paymentservice.exception.OrderAlreadyPaidException;
 import com.innowise.paymentservice.exception.PaymentNotFoundException;
-import com.innowise.paymentservice.exception.RandomNumberTimeoutException;
-import com.innowise.paymentservice.exception.RandomNumberUnavailableException;
 import com.innowise.paymentservice.mapper.PaymentMapperImpl;
-import com.innowise.paymentservice.messaging.PaymentEventPublisher;
 import com.innowise.paymentservice.repository.PaymentFilter;
 import com.innowise.paymentservice.repository.PaymentRepository;
 import com.innowise.paymentservice.repository.PaymentTotal;
@@ -42,13 +35,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
@@ -57,8 +47,9 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * Unit tests of {@link PaymentService} with plain Mockito: no Spring context, no database, no
- * network. The repository and the client of the random number service are mocks; the mapper is
- * the real generated class (it has its own tests); the clock is fixed. Strict stubs: a stubbing
+ * network. The repository is a mock; the mapper is the real generated class (it has its own
+ * tests); the clock is fixed. The completion of a payment is tested in
+ * {@code PaymentProcessorTest}. Strict stubs: a stubbing
  * that the service never uses fails the test.
  *
  * <p>The order id (5), the payer (7) and the other user (8) differ on purpose, so mixing them up
@@ -81,30 +72,15 @@ class PaymentServiceTest {
   private static final Instant FROM = Instant.parse("2026-11-01T00:00:00Z");
   private static final Instant BEFORE = Instant.parse("2026-12-01T00:00:00Z");
 
-  private static final String UNIQUE_ORDER_SUCCESS = "uq_payments_order_id_success";
-
   @Mock
   private PaymentRepository paymentRepository;
-
-  @Mock
-  private RandomNumberClient randomNumberClient;
-
-  @Mock
-  private PaymentEventPublisher eventPublisher;
 
   private PaymentService service;
 
   @BeforeEach
   void createService() {
-    service = new PaymentService(paymentRepository, randomNumberClient, new PaymentMapperImpl(),
-      eventPublisher, Clock.fixed(NOW, ZoneOffset.UTC));
-  }
-
-  /** The error of MongoDB for a violated unique index, with the text that names the index. */
-  private static DuplicateKeyException duplicateKey(String index) {
-    return new DuplicateKeyException(String.format(
-      "E11000 duplicate key error collection: payment_service_db.payments index: %s dup key: { }",
-      index));
+    service = new PaymentService(paymentRepository, new PaymentMapperImpl(),
+      Clock.fixed(NOW, ZoneOffset.UTC));
   }
 
   private static PaymentRequest request(String amount) {
@@ -125,28 +101,11 @@ class PaymentServiceTest {
     });
   }
 
-  private void stubFreeOrderAndNumber(long number) {
-    when(paymentRepository.hasSuccessfulPayment(ORDER_ID)).thenReturn(false);
-    when(randomNumberClient.nextNumber()).thenReturn(number);
-  }
-
   // ---- create
 
-  @ParameterizedTest
-  @CsvSource({"42,SUCCESS", "2,SUCCESS", "0,SUCCESS", "-4,SUCCESS",
-    "7,FAILED", "1,FAILED", "99,FAILED", "-3,FAILED"})
-  void theParityOfTheNumberDecidesTheStatus(long number, PaymentStatus expected) {
-    stubFreeOrderAndNumber(number);
-    stubInsertAssigningAnId();
-
-    PaymentResponse response = service.create(PAYER, request("24.00"));
-
-    assertEquals(expected, response.status());
-  }
-
   @Test
-  void createSavesThePayerFromTheCallerTheTimeFromTheClockAndTheAmountWithTwoDecimals() {
-    stubFreeOrderAndNumber(42L);
+  void createAcceptsAPendingPaymentWithThePayerTheClockAndTwoDecimals() {
+    when(paymentRepository.hasSuccessfulPayment(ORDER_ID)).thenReturn(false);
     stubInsertAssigningAnId();
 
     PaymentResponse response = service.create(PAYER, request("24"));
@@ -157,57 +116,27 @@ class PaymentServiceTest {
     assertAll(
       () -> assertEquals(ORDER_ID, saved.getOrderId()),
       () -> assertEquals(7L, saved.getUserId()),
-      () -> assertEquals(PaymentStatus.SUCCESS, saved.getStatus()),
+      () -> assertEquals(PaymentStatus.PENDING, saved.getStatus()),
       () -> assertEquals(Instant.parse("2026-11-15T12:00:00.123Z"), saved.getTimestamp()),
       () -> assertEquals(new BigDecimal("24.00"), saved.getPaymentAmount()),
       () -> assertEquals(PAYMENT_ID, response.id()),
       () -> assertEquals(ORDER_ID, response.orderId()),
       () -> assertEquals(7L, response.userId()),
-      () -> assertEquals(PaymentStatus.SUCCESS, response.status()),
+      () -> assertEquals(PaymentStatus.PENDING, response.status()),
       () -> assertEquals(Instant.parse("2026-11-15T12:00:00.123Z"), response.timestamp()),
       () -> assertEquals(new BigDecimal("24.00"), response.amount()));
   }
 
   @Test
-  void theEventIsSentAfterTheInsertAndCarriesTheSavedPayment() {
-    stubFreeOrderAndNumber(42L);
-    stubInsertAssigningAnId();
-
-    service.create(PAYER, request("24.00"));
-
-    InOrder order = inOrder(paymentRepository, eventPublisher);
-    ArgumentCaptor<Payment> sent = ArgumentCaptor.forClass(Payment.class);
-    order.verify(paymentRepository).insert(any());
-    order.verify(eventPublisher).publish(sent.capture());
-    assertAll(
-      () -> assertEquals(PAYMENT_ID, sent.getValue().getId()),
-      () -> assertEquals(ORDER_ID, sent.getValue().getOrderId()),
-      () -> assertEquals(7L, sent.getValue().getUserId()),
-      () -> assertEquals(PaymentStatus.SUCCESS, sent.getValue().getStatus()));
-  }
-
-  @Test
-  void aDeclinedPaymentSendsItsEventToo() {
-    stubFreeOrderAndNumber(7L);
-    stubInsertAssigningAnId();
-
-    service.create(PAYER, request("24.00"));
-
-    ArgumentCaptor<Payment> sent = ArgumentCaptor.forClass(Payment.class);
-    verify(eventPublisher).publish(sent.capture());
-    assertEquals(PaymentStatus.FAILED, sent.getValue().getStatus());
-  }
-
-  @Test
   void anAdminWithAProfilePaysAsHimself() {
-    stubFreeOrderAndNumber(3L);
+    when(paymentRepository.hasSuccessfulPayment(ORDER_ID)).thenReturn(false);
     stubInsertAssigningAnId();
 
     PaymentResponse response = service.create(ADMIN, request("10.00"));
 
     assertAll(
       () -> assertEquals(1L, response.userId()),
-      () -> assertEquals(PaymentStatus.FAILED, response.status()));
+      () -> assertEquals(PaymentStatus.PENDING, response.status()));
   }
 
   @Test
@@ -215,11 +144,11 @@ class PaymentServiceTest {
     assertThrows(NullPointerException.class,
       () -> service.create(new Caller(null, true), request("24.00")));
 
-    verifyNoInteractions(paymentRepository, randomNumberClient, eventPublisher);
+    verifyNoInteractions(paymentRepository);
   }
 
   @Test
-  void anOrderThatIsAlreadyPaidIsRefusedBeforeTheRandomNumberServiceIsAsked() {
+  void anOrderThatIsAlreadyPaidIsRefusedAndNothingIsSaved() {
     when(paymentRepository.hasSuccessfulPayment(ORDER_ID)).thenReturn(true);
 
     OrderAlreadyPaidException thrown = assertThrows(OrderAlreadyPaidException.class,
@@ -227,74 +156,7 @@ class PaymentServiceTest {
 
     assertAll(
       () -> assertEquals("Order 5 is already paid", thrown.getMessage()),
-      () -> verifyNoInteractions(randomNumberClient),
-      () -> verify(paymentRepository, never()).insert(any()),
-      () -> verifyNoInteractions(eventPublisher));
-  }
-
-  @Test
-  void aRaceLostToTheUniqueIndexIsTheSameRefusalAndDoesNotRevealTheDocument() {
-    stubFreeOrderAndNumber(42L);
-    when(paymentRepository.insert(any())).thenThrow(duplicateKey(UNIQUE_ORDER_SUCCESS));
-
-    OrderAlreadyPaidException thrown = assertThrows(OrderAlreadyPaidException.class,
-      () -> service.create(PAYER, request("24.00")));
-
-    assertAll(
-      () -> assertEquals("Order 5 is already paid", thrown.getMessage()),
-      () -> assertFalse(thrown.getMessage().contains("dup key")),
-      () -> assertNull(thrown.getCause()),
-      () -> verifyNoInteractions(eventPublisher));
-  }
-
-  @Test
-  void aDuplicateKeyOfAnotherIndexIsABugAndIsPassedOnUnchanged() {
-    stubFreeOrderAndNumber(42L);
-    DuplicateKeyException other = duplicateKey("_id_");
-    when(paymentRepository.insert(any())).thenThrow(other);
-
-    DuplicateKeyException thrown = assertThrows(DuplicateKeyException.class,
-      () -> service.create(PAYER, request("24.00")));
-
-    assertAll(
-      () -> assertSame(other, thrown),
-      () -> verifyNoInteractions(eventPublisher));
-  }
-
-  @Test
-  void aDuplicateKeyThatNamesNoIndexIsPassedOnUnchanged() {
-    stubFreeOrderAndNumber(42L);
-    DuplicateKeyException unknown = new DuplicateKeyException("something else went wrong");
-    when(paymentRepository.insert(any())).thenThrow(unknown);
-
-    assertSame(unknown, assertThrows(DuplicateKeyException.class,
-      () -> service.create(PAYER, request("24.00"))));
-  }
-
-  @Test
-  void whenTheRandomNumberServiceIsNotAvailableNothingIsSaved() {
-    when(paymentRepository.hasSuccessfulPayment(ORDER_ID)).thenReturn(false);
-    RandomNumberUnavailableException failure = new RandomNumberUnavailableException();
-    when(randomNumberClient.nextNumber()).thenThrow(failure);
-
-    assertSame(failure, assertThrows(RandomNumberUnavailableException.class,
-      () -> service.create(PAYER, request("24.00"))));
-    assertAll(
-      () -> verify(paymentRepository, never()).insert(any()),
-      () -> verifyNoInteractions(eventPublisher));
-  }
-
-  @Test
-  void whenTheRandomNumberServiceIsTooSlowNothingIsSaved() {
-    when(paymentRepository.hasSuccessfulPayment(ORDER_ID)).thenReturn(false);
-    RandomNumberTimeoutException failure = new RandomNumberTimeoutException();
-    when(randomNumberClient.nextNumber()).thenThrow(failure);
-
-    assertSame(failure, assertThrows(RandomNumberTimeoutException.class,
-      () -> service.create(PAYER, request("24.00"))));
-    assertAll(
-      () -> verify(paymentRepository, never()).insert(any()),
-      () -> verifyNoInteractions(eventPublisher));
+      () -> verify(paymentRepository, never()).insert(any()));
   }
 
   // ---- getById

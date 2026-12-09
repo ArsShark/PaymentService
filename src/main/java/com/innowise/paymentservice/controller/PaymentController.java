@@ -63,9 +63,10 @@ public class PaymentController {
   }
 
   /**
-   * Makes a payment of the profile of the token: 201 with the {@code Location}, whatever the
-   * outcome is. 409 when the order is already paid, 502 or 504 when the random number service
-   * cannot decide (nothing is saved then).
+   * Accepts a payment of the profile of the token: 202 with the payment as it is now
+   * ({@code PENDING}) and the {@code Location} to read it from. The outcome ({@code SUCCESS} or
+   * {@code FAILED}) is decided afterwards, so the caller reads the payment again with
+   * {@code GET}. 409 when the order is already paid.
    */
   @PostMapping
   @PreAuthorize(AccessRules.ANY_ROLE)
@@ -74,7 +75,7 @@ public class PaymentController {
     PaymentResponse created = paymentService.create(Callers.owner(authentication), request);
     URI location = ServletUriComponentsBuilder.fromCurrentRequestUri()
       .path("/{id}").buildAndExpand(created.id()).toUri();
-    return ResponseEntity.created(location).body(created);
+    return ResponseEntity.accepted().location(location).body(created);
   }
 
   /** Returns one payment: 200, or 404 for a missing payment and for one of somebody else. */
