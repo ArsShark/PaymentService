@@ -1,6 +1,7 @@
 package com.innowise.paymentservice.integration;
 
 import static com.innowise.paymentservice.integration.PaymentApiSupport.anna;
+import static com.innowise.paymentservice.integration.PaymentApiSupport.idOf;
 import static com.innowise.paymentservice.integration.PaymentApiSupport.pay;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;

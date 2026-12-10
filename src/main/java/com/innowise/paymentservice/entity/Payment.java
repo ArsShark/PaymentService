@@ -87,6 +87,9 @@ public class Payment {
     this.status = Objects.requireNonNull(status, "status");
     this.timestamp = Objects.requireNonNull(timestamp, "timestamp").truncatedTo(ChronoUnit.MILLIS);
     this.paymentAmount = toAmountScale(Objects.requireNonNull(paymentAmount, "paymentAmount"));
+    // A payment that waits for its outcome starts with the outbox flag down. Any other status
+    // has no flag: such a payment was made before the outbox existed and is never sent again.
+    this.eventPublished = status == PaymentStatus.PENDING ? Boolean.FALSE : null;
   }
 
   /**
@@ -101,10 +104,7 @@ public class Payment {
    */
   public static Payment pending(long orderId, long userId, Instant timestamp,
                                 BigDecimal paymentAmount) {
-    Payment payment = new Payment(orderId, userId, PaymentStatus.PENDING, timestamp,
-      paymentAmount);
-    payment.eventPublished = false;
-    return payment;
+    return new Payment(orderId, userId, PaymentStatus.PENDING, timestamp, paymentAmount);
   }
 
   /**

@@ -35,8 +35,17 @@ class PaymentTest {
       () -> assertEquals(new BigDecimal("24.00"), payment.getPaymentAmount()));
   }
 
+  /** The mapper builds a payment through the constructor: a pending one has the flag too. */
   @Test
-  void aPaymentMadeWithTheConstructorHasNoOutboxFlag() {
+  void aPendingPaymentMadeWithTheConstructorHasTheOutboxFlagDown() {
+    Payment payment = new Payment(5L, 7L, PaymentStatus.PENDING,
+      Instant.parse("2026-12-05T10:00:00Z"), new BigDecimal("24.00"));
+
+    assertEquals(Boolean.FALSE, payment.getEventPublished());
+  }
+
+  @Test
+  void aCompletedPaymentMadeWithTheConstructorHasNoOutboxFlag() {
     Payment payment = new Payment(5L, 7L, PaymentStatus.SUCCESS,
       Instant.parse("2026-12-05T10:00:00Z"), new BigDecimal("24.00"));
 
