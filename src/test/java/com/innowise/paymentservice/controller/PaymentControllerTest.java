@@ -94,6 +94,11 @@ class PaymentControllerTest {
       .authorities(new SimpleGrantedAuthority("ROLE_ADMIN"));
   }
 
+  private static RequestPostProcessor userWithoutProfile() {
+    return jwt().jwt(token -> token.claim("email", "user@example.com"))
+      .authorities(new SimpleGrantedAuthority("ROLE_USER"));
+  }
+
   private static RequestPostProcessor adminWithoutProfile() {
     return jwt().jwt(token -> token.claim("email", "admin@example.com"))
       .authorities(new SimpleGrantedAuthority("ROLE_ADMIN"));
@@ -116,39 +121,26 @@ class PaymentControllerTest {
   // ---- create
 
   @Test
-  void createReturns201WithLocationBodyAndThePayerFromTheToken() throws Exception {
+  void createReturns202WithLocationAndAPendingPaymentOfThePayerFromTheToken() throws Exception {
     when(paymentService.create(eq(BUYER), any(PaymentRequest.class)))
-      .thenReturn(payment(PaymentStatus.SUCCESS));
+      .thenReturn(payment(PaymentStatus.PENDING));
 
     mockMvc.perform(post("/api/payments").with(user())
       .contentType(MediaType.APPLICATION_JSON)
       .content(VALID_PAYMENT_JSON)).andExpectAll(
-      status().isCreated(),
+      status().isAccepted(),
       header().string(HttpHeaders.LOCATION,
         String.format("http://localhost/api/payments/%s", PAYMENT_ID)),
       jsonPath("$.id").value(PAYMENT_ID),
       jsonPath("$.orderId").value(5),
       jsonPath("$.userId").value(7),
-      jsonPath("$.status").value("SUCCESS"),
+      jsonPath("$.status").value("PENDING"),
       jsonPath("$.timestamp").value(NOW.toString()),
       jsonPath("$.amount").value(24.00));
 
     ArgumentCaptor<PaymentRequest> request = ArgumentCaptor.forClass(PaymentRequest.class);
     verify(paymentService).create(eq(BUYER), request.capture());
     assertEquals(new PaymentRequest(5L, new BigDecimal("24.00")), request.getValue());
-  }
-
-  /** A declined payment is still a created record: the outcome is data, not an error. */
-  @Test
-  void createReturns201AlsoForAFailedPayment() throws Exception {
-    when(paymentService.create(eq(BUYER), any(PaymentRequest.class)))
-      .thenReturn(payment(PaymentStatus.FAILED));
-
-    mockMvc.perform(post("/api/payments").with(user())
-      .contentType(MediaType.APPLICATION_JSON)
-      .content(VALID_PAYMENT_JSON)).andExpectAll(
-      status().isCreated(),
-      jsonPath("$.status").value("FAILED"));
   }
 
   /** The body has no payer or outcome: fields that a client adds are not used. */
@@ -162,7 +154,7 @@ class PaymentControllerTest {
       """;
 
     mockMvc.perform(post("/api/payments").with(user())
-      .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isCreated());
+      .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isAccepted());
 
     verify(paymentService).create(eq(BUYER), eq(new PaymentRequest(5L, new BigDecimal("24.00"))));
   }
@@ -174,7 +166,7 @@ class PaymentControllerTest {
 
     mockMvc.perform(post("/api/payments").with(admin())
       .contentType(MediaType.APPLICATION_JSON)
-      .content(VALID_PAYMENT_JSON)).andExpect(status().isCreated());
+      .content(VALID_PAYMENT_JSON)).andExpect(status().isAccepted());
 
     verify(paymentService).create(eq(new Caller(1L, true)), any(PaymentRequest.class));
   }
@@ -443,23 +435,14 @@ class PaymentControllerTest {
         jsonPath("$.detail").value("Invalid value of the parameter 'orderId'"));
   }
 
-  @Test
-  void getAllIsForbiddenForAUserAndTheServiceIsNeverCalled() throws Exception {
-    mockMvc.perform(get("/api/payments").with(user())).andExpectAll(
-      status().isForbidden(),
-      jsonPath("$.detail").value("Access is denied"));
-
-    verifyNoInteractions(paymentService);
-  }
-
-  // ---- getMy
+  // ---- getAll as a user: only his own payments
 
   @Test
-  void getMyAsksForThePaymentsOfTheCallerOnly() throws Exception {
+  void getAllOfAUserAsksForThePaymentsOfTheCallerOnly() throws Exception {
     when(paymentService.findOwn(eq(7L), any(PaymentFilter.class), any(Pageable.class)))
       .thenReturn(pageOf(payment(PaymentStatus.SUCCESS)));
 
-    mockMvc.perform(get("/api/payments/my").with(user())
+    mockMvc.perform(get("/api/payments").with(user())
       .param("orderId", "5").param("status", "SUCCESS")).andExpectAll(
       status().isOk(),
       jsonPath("$.content[0].userId").value(7),
@@ -467,15 +450,16 @@ class PaymentControllerTest {
 
     verify(paymentService).findOwn(eq(7L),
       eq(new PaymentFilter(null, 5L, PaymentStatus.SUCCESS)), any(Pageable.class));
+    verify(paymentService, never()).findAll(any(PaymentFilter.class), any(Pageable.class));
   }
 
-  /** There is no payer parameter: a {@code userId} that a client adds is never used. */
+  /** The payer of a user is his token: a {@code userId} that a user sends is replaced. */
   @Test
-  void getMyIgnoresAUserIdParameter() throws Exception {
+  void getAllOfAUserReplacesAUserIdParameterWithTheOneOfTheToken() throws Exception {
     when(paymentService.findOwn(eq(7L), any(PaymentFilter.class), any(Pageable.class)))
       .thenReturn(pageOf());
 
-    mockMvc.perform(get("/api/payments/my").with(user()).param("userId", "99"))
+    mockMvc.perform(get("/api/payments").with(user()).param("userId", "99"))
       .andExpect(status().isOk());
 
     ArgumentCaptor<PaymentFilter> filter = ArgumentCaptor.forClass(PaymentFilter.class);
@@ -484,23 +468,47 @@ class PaymentControllerTest {
   }
 
   @Test
-  void getMyIsRefusedWith403ForATokenWithoutAProfile() throws Exception {
-    mockMvc.perform(get("/api/payments/my").with(adminWithoutProfile()))
+  void getAllIsRefusedWith403ForAUserWhoseTokenHasNoProfile() throws Exception {
+    mockMvc.perform(get("/api/payments").with(userWithoutProfile()))
       .andExpect(status().isForbidden());
 
     verifyNoInteractions(paymentService);
   }
 
+  /** An admin needs no profile to list: the filter is his to choose. */
+  @Test
+  void getAllOfAnAdminWithoutAProfileListsEverybody() throws Exception {
+    when(paymentService.findAll(any(PaymentFilter.class), any(Pageable.class)))
+      .thenReturn(pageOf());
+
+    mockMvc.perform(get("/api/payments").with(adminWithoutProfile()).param("userId", "9"))
+      .andExpect(status().isOk());
+
+    verify(paymentService).findAll(eq(new PaymentFilter(9L, null, null)), any(Pageable.class));
+  }
+
+  // ---- the old paths of the own list and total are gone
+
+  @Test
+  void theOldOwnListIsNowOnlyTheIdMy() throws Exception {
+    when(paymentService.getById(eq("my"), any(Caller.class)))
+      .thenThrow(new PaymentNotFoundException());
+
+    mockMvc.perform(get("/api/payments/my").with(user())).andExpect(status().isNotFound());
+  }
+
+  // ---- summary of one user
+
   // ---- totals
 
   @Test
-  void getMyTotalSumsThePeriodOfTheCaller() throws Exception {
+  void aUserGetsHisOwnSummary() throws Exception {
     Instant from = Instant.parse("2026-11-01T00:00:00Z");
     Instant before = Instant.parse("2026-12-01T00:00:00Z");
     when(paymentService.totalOfUser(7L, from, before))
       .thenReturn(new PaymentTotalResponse(new BigDecimal("48.00"), 2, from, before));
 
-    mockMvc.perform(get("/api/payments/my/total").with(user())
+    mockMvc.perform(get("/api/payments/users/{userId}/summary", 7).with(user())
       .param("from", "2026-11-01T00:00:00Z").param("before", "2026-12-01T00:00:00Z"))
       .andExpectAll(
         status().isOk(),
@@ -510,9 +518,33 @@ class PaymentControllerTest {
         jsonPath("$.before").value("2026-12-01T00:00:00Z"));
   }
 
+  /** The decision comes from the id alone: the service is never asked. */
   @Test
-  void getMyTotalIsRefusedWith403ForATokenWithoutAProfile() throws Exception {
-    mockMvc.perform(get("/api/payments/my/total").with(adminWithoutProfile())
+  void aUserIsRefusedTheSummaryOfAnotherUser() throws Exception {
+    mockMvc.perform(get("/api/payments/users/{userId}/summary", 8).with(user())
+      .param("from", "2026-11-01T00:00:00Z").param("before", "2026-12-01T00:00:00Z"))
+      .andExpectAll(
+        status().isForbidden(),
+        jsonPath("$.detail").value("Access is denied"));
+
+    verifyNoInteractions(paymentService);
+  }
+
+  @Test
+  void anAdminGetsTheSummaryOfAnyUserEvenWithoutAProfile() throws Exception {
+    Instant from = Instant.parse("2026-11-01T00:00:00Z");
+    Instant before = Instant.parse("2026-12-01T00:00:00Z");
+    when(paymentService.totalOfUser(9L, from, before))
+      .thenReturn(new PaymentTotalResponse(new BigDecimal("5.00"), 1, from, before));
+
+    mockMvc.perform(get("/api/payments/users/{userId}/summary", 9).with(adminWithoutProfile())
+      .param("from", "2026-11-01T00:00:00Z").param("before", "2026-12-01T00:00:00Z"))
+      .andExpectAll(status().isOk(), jsonPath("$.total").value(5.00));
+  }
+
+  @Test
+  void aUserWhoseTokenHasNoProfileIsRefusedTheSummary() throws Exception {
+    mockMvc.perform(get("/api/payments/users/{userId}/summary", 7).with(userWithoutProfile())
       .param("from", "2026-11-01T00:00:00Z").param("before", "2026-12-01T00:00:00Z"))
       .andExpect(status().isForbidden());
 
@@ -520,13 +552,22 @@ class PaymentControllerTest {
   }
 
   @Test
-  void getTotalSumsThePeriodOfEverybodyForAnAdmin() throws Exception {
+  void aSummaryOfAUserIdThatIsNotANumberIsA400() throws Exception {
+    mockMvc.perform(get("/api/payments/users/{userId}/summary", "abc").with(admin())
+      .param("from", "2026-11-01T00:00:00Z").param("before", "2026-12-01T00:00:00Z"))
+      .andExpect(status().isBadRequest());
+
+    verifyNoInteractions(paymentService);
+  }
+
+  @Test
+  void getSummarySumsThePeriodOfEverybodyForAnAdmin() throws Exception {
     Instant from = Instant.parse("2026-11-01T00:00:00Z");
     Instant before = Instant.parse("2026-12-01T00:00:00Z");
     when(paymentService.totalOfAll(from, before))
       .thenReturn(new PaymentTotalResponse(new BigDecimal("1234.50"), 9, from, before));
 
-    mockMvc.perform(get("/api/payments/total").with(admin())
+    mockMvc.perform(get("/api/payments/summary").with(admin())
       .param("from", "2026-11-01T00:00:00Z").param("before", "2026-12-01T00:00:00Z"))
       .andExpectAll(
         status().isOk(),
@@ -534,10 +575,10 @@ class PaymentControllerTest {
         jsonPath("$.count").value(9));
   }
 
-  /** "/total" must not be taken for the id of a payment, which a user may read. */
+  /** "/summary" must not be taken for the id of a payment, which a user may read. */
   @Test
-  void getTotalIsForbiddenForAUserAndTheServiceIsNeverCalled() throws Exception {
-    mockMvc.perform(get("/api/payments/total").with(user())
+  void getSummaryIsForbiddenForAUserAndTheServiceIsNeverCalled() throws Exception {
+    mockMvc.perform(get("/api/payments/summary").with(user())
       .param("from", "2026-11-01T00:00:00Z").param("before", "2026-12-01T00:00:00Z"))
       .andExpectAll(
         status().isForbidden(),
@@ -549,11 +590,11 @@ class PaymentControllerTest {
 
   @Test
   void aTotalNeedsBothBounds() throws Exception {
-    mockMvc.perform(get("/api/payments/total").with(admin())
+    mockMvc.perform(get("/api/payments/summary").with(admin())
       .param("from", "2026-11-01T00:00:00Z")).andExpectAll(
       status().isBadRequest(),
       content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
-    mockMvc.perform(get("/api/payments/my/total").with(user())
+    mockMvc.perform(get("/api/payments/users/{userId}/summary", 7).with(user())
       .param("before", "2026-11-01T00:00:00Z")).andExpect(status().isBadRequest());
 
     verifyNoInteractions(paymentService);
@@ -561,7 +602,7 @@ class PaymentControllerTest {
 
   @Test
   void aBoundThatIsNotAnInstantIsRefusedWithoutEchoingIt() throws Exception {
-    mockMvc.perform(get("/api/payments/total").with(admin())
+    mockMvc.perform(get("/api/payments/summary").with(admin())
       .param("from", "yesterday-secret").param("before", "2026-11-01T00:00:00Z"))
       .andExpectAll(
         status().isBadRequest(),
@@ -574,7 +615,7 @@ class PaymentControllerTest {
     when(paymentService.totalOfAll(any(Instant.class), any(Instant.class)))
       .thenThrow(new InvalidPeriodException());
 
-    mockMvc.perform(get("/api/payments/total").with(admin())
+    mockMvc.perform(get("/api/payments/summary").with(admin())
       .param("from", "2026-11-01T00:00:00Z").param("before", "2026-11-01T00:00:00Z"))
       .andExpectAll(
         status().isBadRequest(),

@@ -103,22 +103,23 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
       .apply(springSecurity()).build();
 
     try (LogCapture capture = LogCapture.attach()) {
-      // Successes: a paid and a failed payment of two users, an admin who pays as himself, and
-      // every kind of reading.
-      RandomApiStub.answersWith(2);
+      // Successes: a paid and a failed payment of two users, an admin who pays as himself, their
+      // completion and their events, and every kind of reading. The numbers come in the order
+      // of the payments: even, odd, even.
+      RandomApiStub.answersInOrder(0, 2, 3, 2);
       MvcResult paid = mockMvc.perform(pay(anna, 708_001, "24.00"))
-        .andExpect(status().isCreated()).andReturn();
-      RandomApiStub.answersWith(3);
-      mockMvc.perform(pay(boris, 708_002, "10.50")).andExpect(status().isCreated());
-      RandomApiStub.answersWith(2);
-      mockMvc.perform(pay(boss, 708_003, "5.00")).andExpect(status().isCreated());
+        .andExpect(status().isAccepted()).andReturn();
+      mockMvc.perform(pay(boris, 708_002, "10.50")).andExpect(status().isAccepted());
+      mockMvc.perform(pay(boss, 708_003, "5.00")).andExpect(status().isAccepted());
+      completePending();
+      sendEvents();
       String id = idOf(paid);
       mockMvc.perform(as(get("/api/payments/{id}", id), anna)).andExpect(status().isOk());
-      mockMvc.perform(as(get("/api/payments/my"), anna)).andExpect(status().isOk());
+      mockMvc.perform(as(get("/api/payments"), anna)).andExpect(status().isOk());
       mockMvc.perform(get("/api/payments")).andExpect(status().isOk());
-      mockMvc.perform(as(get(String.format("/api/payments/my/total?%s", PERIOD)), anna))
+      mockMvc.perform(as(get(String.format("/api/payments/users/7/summary?%s", PERIOD)), anna))
         .andExpect(status().isOk());
-      mockMvc.perform(get(String.format("/api/payments/total?%s", PERIOD)))
+      mockMvc.perform(get(String.format("/api/payments/summary?%s", PERIOD)))
         .andExpect(status().isOk());
 
       // Refusals: 404 (a foreign payment and an id that is no id), 409, 403, and bad requests.
@@ -127,11 +128,12 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
       mockMvc.perform(as(get("/api/payments/secretpathid"), anna))
         .andExpect(status().isNotFound());
       mockMvc.perform(pay(anna, 708_001, "24.00")).andExpect(status().isConflict());
-      mockMvc.perform(as(get("/api/payments"), anna)).andExpect(status().isForbidden());
+      mockMvc.perform(as(get(String.format("/api/payments/users/8/summary?%s", PERIOD)), anna))
+        .andExpect(status().isForbidden());
       mockMvc.perform(pay(ADMIN_TOKEN, 708_004, "24.00")).andExpect(status().isForbidden());
       mockMvc.perform(get("/api/payments").param("status", "secret-status-value"))
         .andExpect(status().isBadRequest());
-      mockMvc.perform(get("/api/payments/total")
+      mockMvc.perform(get("/api/payments/summary")
           .param("from", "secret-date-value").param("before", "2026-11-20T00:00:00Z"))
         .andExpect(status().isBadRequest());
       mockMvc.perform(get("/api/payments").param("sort", "secret-sort-property"))
@@ -146,27 +148,28 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
         .andExpect(status().isUnsupportedMediaType());
 
       // 401: no token and every kind of bad token.
-      anonymous.perform(get("/api/payments/my")).andExpect(status().isUnauthorized());
+      anonymous.perform(get("/api/payments")).andExpect(status().isUnauthorized());
       for (String bad : new String[] {expired, anotherKey, garbage}) {
-        anonymous.perform(as(get("/api/payments/my"), bad)).andExpect(status().isUnauthorized());
+        anonymous.perform(as(get("/api/payments"), bad)).andExpect(status().isUnauthorized());
       }
 
       // The troubles of the random number service: an error status, a broken connection and an
-      // answer that does not come in time.
+      // answer that does not come in time. The payment is accepted and stays pending; every
+      // round of the processor meets the same payment again.
+      mockMvc.perform(pay(anna, 708_006, "24.00")).andExpect(status().isAccepted());
       RandomApiStub.answersWithStatus(503);
-      mockMvc.perform(pay(anna, 708_006, "24.00")).andExpect(status().isBadGateway());
+      completePending();
       RandomApiStub.answersWithFault(Fault.CONNECTION_RESET_BY_PEER);
-      mockMvc.perform(pay(anna, 708_007, "24.00")).andExpect(status().isBadGateway());
+      completePending();
       RandomApiStub.answersAfter(2, 8000);
-      mockMvc.perform(pay(anna, 708_008, "24.00")).andExpect(status().isGatewayTimeout());
-
-      // The events are sent in the background: let every send finish, then look at the log.
-      kafkaTemplate.flush();
+      completePending();
 
       assertAll(
         () -> assertFalse(capture.lines().isEmpty(), "the run must have logged something"),
-        () -> assertTrue(capture.contains("Created payment")),
-        () -> assertTrue(capture.contains("Published CREATE_PAYMENT of payment")),
+        () -> assertTrue(capture.contains("Accepted payment")),
+        () -> assertTrue(capture.contains("of order 708001 is SUCCESS")),
+        () -> assertTrue(capture.contains("of order 708002 is FAILED")),
+        () -> assertTrue(capture.contains("Delivered PAYMENT_COMPLETED of payment")),
         () -> assertTrue(capture.contains("Payment refused: order 708001 is already paid")),
         () -> assertTrue(capture.contains("Request rejected with status 404")),
         () -> assertTrue(capture.contains("Request rejected with status 409")),
@@ -175,8 +178,7 @@ class ApiSecretsNotLoggedIntegrationTest extends AbstractIntegrationTest {
         () -> assertTrue(capture.contains("The random number service answered with status 503")),
         () -> assertTrue(capture.contains("The call to the random number service failed (")),
         () -> assertTrue(capture.contains("The call to the random number service ran out of")),
-        () -> assertTrue(capture.contains("Request failed with status 502")),
-        () -> assertTrue(capture.contains("Request failed with status 504")));
+        () -> assertTrue(capture.contains("stays pending")));
       secrets.forEach((name, secret) -> assertFalse(capture.contains(secret),
         String.format("%s must not be logged", name)));
     }

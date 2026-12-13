@@ -4,19 +4,23 @@ import com.innowise.paymentservice.entity.Payment;
 import com.innowise.paymentservice.entity.PaymentStatus;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import org.bson.Document;
 import org.bson.types.Decimal128;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.aggregation.Aggregation;
 import org.springframework.data.mongodb.core.aggregation.TypedAggregation;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.data.support.PageableExecutionUtils;
 
 /**
@@ -87,6 +91,48 @@ class PaymentQueriesImpl implements PaymentQueries {
     }
     return PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(),
       sort.and(Sort.by(ID)));
+  }
+
+  @Override
+  public Optional<Payment> complete(String id, PaymentStatus status, Instant completedAt) {
+    Objects.requireNonNull(id, "id");
+    Objects.requireNonNull(status, "status");
+    Objects.requireNonNull(completedAt, "completedAt");
+    if (status == PaymentStatus.PENDING) {
+      throw new IllegalArgumentException("a payment cannot be completed as PENDING");
+    }
+    Query query = new Query(Criteria.where(ID).is(id)
+      .and("status").is(PaymentStatus.PENDING));
+    Update update = new Update()
+      .set("status", status)
+      .set("completedAt", completedAt.truncatedTo(ChronoUnit.MILLIS))
+      .set("eventPublished", false);
+    return Optional.ofNullable(mongoTemplate.findAndModify(query, update,
+      FindAndModifyOptions.options().returnNew(true), Payment.class));
+  }
+
+  @Override
+  public List<Payment> findPending(int limit) {
+    Query query = new Query(Criteria.where("status").is(PaymentStatus.PENDING))
+      .with(Sort.by("timestamp", ID)).limit(limit);
+    return mongoTemplate.find(query, Payment.class);
+  }
+
+  @Override
+  public List<Payment> findUnpublished(int limit) {
+    // "eventPublished is false" must be in the query: it is the condition of the partial index.
+    Query query = new Query(Criteria.where("eventPublished").is(false)
+      .and("status").ne(PaymentStatus.PENDING))
+      .with(Sort.by("timestamp", ID)).limit(limit);
+    return mongoTemplate.find(query, Payment.class);
+  }
+
+  @Override
+  public boolean markPublished(String id) {
+    Objects.requireNonNull(id, "id");
+    Query query = new Query(Criteria.where(ID).is(id).and("eventPublished").is(false));
+    return mongoTemplate.updateFirst(query, new Update().set("eventPublished", true),
+      Payment.class).getModifiedCount() == 1;
   }
 
   @Override

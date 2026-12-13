@@ -12,7 +12,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Proves that the integration test infrastructure works: the application starts on a real
- * MongoDB, the changelog is applied, and the state is reset between tests, which every later
+ * MongoDB, the change units are applied, and the state is reset between tests, which every later
  * integration test relies on.
  */
 class SmokeIntegrationTest extends AbstractIntegrationTest {
@@ -30,7 +30,7 @@ class SmokeIntegrationTest extends AbstractIntegrationTest {
       .into(new ArrayList<>()).size();
     assertAll(
       () -> assertEquals(0, mongoTemplate.getCollection(PAYMENTS).countDocuments()),
-      // The index of _id and the four of the changelog.
-      () -> assertEquals(5, indexes));
+      // The index of _id, the four of the first unit and the index of the outbox.
+      () -> assertEquals(6, indexes));
   }
 }

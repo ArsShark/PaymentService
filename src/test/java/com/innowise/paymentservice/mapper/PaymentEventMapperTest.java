@@ -13,6 +13,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * Checks the conversion of {@link PaymentEventMapper}. The order id (5) and the payer (7) differ
@@ -29,13 +30,23 @@ class PaymentEventMapperTest {
     return TestPayments.saved(id, 5L, 7L, status, TIME, amount);
   }
 
+  /** The event happened when the payment got its status, not when it was accepted. */
+  @Test
+  void theEventOccurredWhenThePaymentWasCompleted() {
+    Instant completedAt = TIME.plusSeconds(30);
+    Payment payment = payment(PAYMENT_ID, PaymentStatus.SUCCESS, "24.00");
+    ReflectionTestUtils.setField(payment, "completedAt", completedAt);
+
+    assertEquals(completedAt, mapper.toEvent(payment).occurredAt());
+  }
+
   @ParameterizedTest
   @EnumSource(PaymentStatus.class)
   void aPaymentBecomesItsEventWithTheSameFacts(PaymentStatus status) {
     PaymentEvent event = mapper.toEvent(payment(PAYMENT_ID, status, "24.5"));
 
     assertAll(
-      () -> assertEquals("CREATE_PAYMENT", event.eventType()),
+      () -> assertEquals("PAYMENT_COMPLETED", event.eventType()),
       () -> assertEquals(PAYMENT_ID, event.paymentId()),
       () -> assertEquals(5L, event.orderId()),
       () -> assertEquals(7L, event.userId()),

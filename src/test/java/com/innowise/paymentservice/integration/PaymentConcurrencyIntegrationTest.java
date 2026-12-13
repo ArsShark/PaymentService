@@ -1,17 +1,19 @@
 package com.innowise.paymentservice.integration;
 
 import static com.innowise.paymentservice.integration.PaymentApiSupport.anna;
-import static com.innowise.paymentservice.integration.PaymentApiSupport.bodyOf;
 import static com.innowise.paymentservice.integration.PaymentApiSupport.boris;
-import static com.innowise.paymentservice.integration.PaymentApiSupport.detailOf;
 import static com.innowise.paymentservice.integration.PaymentApiSupport.pay;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.innowise.paymentservice.repository.PaymentRepository;
 import com.jayway.jsonpath.JsonPath;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -22,65 +24,104 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.bson.Document;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.RepetitionInfo;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
 /**
- * An order paid by several requests at the same moment: the unique index of the successful
- * payments decides, and the answers, the database and the topic agree about the result.
+ * An order paid by several requests at the same moment, and the background steps that run at
+ * the same moment (two instances of the service, or a retry that overlaps): the unique index of
+ * the successful payments and the conditional updates decide, and the answers, the database and
+ * the topic agree about the result.
  *
- * <p>Every request is a call on its own thread, and all threads are released by a barrier at
- * the same moment. A race is a matter of luck, so each test is repeated; a correct service
- * passes every repetition, because only what holds whichever way the requests interleave is
- * checked. Eight requests are in flight at most. Every repetition pays an order of its own,
- * because the topic of the events is shared and never emptied.
+ * <p>Every call is a task on its own thread, and all threads are released by a barrier at the
+ * same moment. A race is a matter of luck, so each test is repeated; a correct service passes
+ * every repetition, because only what holds whichever way the calls interleave is checked. Eight
+ * calls are in flight at most. Every repetition pays an order of its own, because the topic of
+ * the events is shared and never emptied.
  */
 class PaymentConcurrencyIntegrationTest extends AbstractIntegrationTest {
 
   private static final int REQUESTS = 8;
-  private static final int CREATED = 201;
-  private static final int CONFLICT = 409;
+  private static final int ACCEPTED = 202;
+
+  @Autowired
+  private PaymentRepository paymentRepository;
 
   /**
-   * Every number is even, so every request that gets as far as the number would pay the order,
-   * and the answer is delayed so that all requests have passed the check "is the order already
-   * paid" before the first one is saved. Then the unique index is the only thing that stands
-   * between the requests and eight successful payments of one order. Exactly one request wins
-   * whichever way they interleave: a request that comes late sees the payment and is refused
-   * by the check, the others lose at the index, and both give the same 409.
+   * Eight requests pay one order together. The check "is the order already paid" cannot refuse
+   * any of them, because nothing is paid until a payment is completed: all eight are accepted.
+   * Every number is even, so every payment would succeed; the unique index lets only the first
+   * {@code SUCCESS} in, and the other seven payments are completed as {@code FAILED}. Exactly one
+   * wins whichever way the requests interleave.
    */
   @RepeatedTest(5)
-  void eightRequestsToPayOneOrderGiveOneSuccessAndSevenRefusals(RepetitionInfo info)
+  void eightRequestsToPayOneOrderAreAllAcceptedAndOnlyOneSucceeds(RepetitionInfo info)
     throws Exception {
     long orderId = 707_000 + info.getCurrentRepetition();
-    RandomApiStub.answersAfter(2, 400);
+    RandomApiStub.answersWith(2);
 
     List<MockHttpServletResponse> answers = runTogether(payersOf(orderId));
+    int completed = completePending();
+    int sent = sendEvents();
 
     List<Integer> statuses = answers.stream().map(MockHttpServletResponse::getStatus).toList();
-    long created = statuses.stream().filter(status -> status == CREATED).count();
-    long refused = statuses.stream().filter(status -> status == CONFLICT).count();
-    List<MockHttpServletResponse> losers = answers.stream()
-      .filter(answer -> answer.getStatus() == CONFLICT).toList();
     List<ConsumerRecord<String, String>> events = publishedEventsOf(orderId);
-    String eventStatus = events.isEmpty() ? "no event"
-      : JsonPath.read(events.get(0).value(), "$.status");
+    long successEvents = events.stream()
+      .filter(event -> "SUCCESS".equals(JsonPath.read(event.value(), "$.status"))).count();
     assertAll(
-      () -> assertEquals(1, created, String.format("statuses: %s", statuses)),
-      () -> assertEquals(REQUESTS - 1, refused, String.format("statuses: %s", statuses)),
-      () -> assertEquals(1, documentsOf(orderId, null), "one document, whoever won"),
+      () -> assertTrue(statuses.stream().allMatch(status -> status == ACCEPTED),
+        String.format("statuses: %s", statuses)),
+      () -> assertEquals(REQUESTS, documentsOf(orderId, null), "every request left a payment"),
+      () -> assertEquals(REQUESTS, completed),
+      () -> assertEquals(1, documentsOf(orderId, "SUCCESS"), "one winner"),
+      () -> assertEquals(REQUESTS - 1, documentsOf(orderId, "FAILED")),
+      () -> assertEquals(0, documentsOf(orderId, "PENDING")),
+      () -> assertEquals(REQUESTS, sent),
+      () -> assertEquals(REQUESTS, events.size(), "an event for every completed payment"),
+      () -> assertEquals(1, successEvents, "and one of them is the success"));
+  }
+
+  /**
+   * Eight workers complete the same pending payments at the same moment (two instances of the
+   * service, or a slow round that overlaps the next one). The completion is a conditional update,
+   * so every payment is completed by ONE worker: the counts that the workers report add up to
+   * the number of payments, and still only one payment succeeds. Then eight workers send the
+   * events at the same moment: an event may be sent twice (at-least-once, the Order Service
+   * ignores a repeat), but every event is marked as sent by one worker only, and none is lost.
+   */
+  @RepeatedTest(5)
+  void parallelWorkersCompleteEveryPaymentOnceAndLoseNoEvent(RepetitionInfo info)
+    throws Exception {
+    long orderId = 707_200 + info.getCurrentRepetition();
+    RandomApiStub.answersWith(2);
+    for (int i = 0; i < REQUESTS; i++) {
+      mockMvc.perform(pay(anna(), orderId, "24.00")).andExpect(status().isAccepted());
+    }
+
+    int completed = runTogether(workers(this::completePending)).stream()
+      .mapToInt(Integer::intValue).sum();
+    int marked = runTogether(workers(this::sendEvents)).stream()
+      .mapToInt(Integer::intValue).sum();
+
+    Set<String> paymentsWithAnEvent = new HashSet<>();
+    List<ConsumerRecord<String, String>> events = publishedEventsOf(orderId);
+    events.forEach(event -> paymentsWithAnEvent.add(JsonPath.read(event.value(), "$.paymentId")));
+    assertAll(
+      () -> assertEquals(REQUESTS, completed, "every payment is completed by one worker"),
       () -> assertEquals(1, documentsOf(orderId, "SUCCESS")),
-      () -> assertEquals(1, events.size(), "one event for the one payment"),
-      () -> assertEquals("SUCCESS", eventStatus),
-      () -> assertTrue(losers.stream().allMatch(PaymentConcurrencyIntegrationTest::isTheRefusal),
-        "every refusal says the order is paid"));
+      () -> assertEquals(REQUESTS - 1, documentsOf(orderId, "FAILED")),
+      () -> assertEquals(REQUESTS, marked, "every event is marked as sent by one worker"),
+      () -> assertTrue(paymentRepository.findUnpublished(100).isEmpty()),
+      () -> assertEquals(REQUESTS, paymentsWithAnEvent.size(), "no event is lost"),
+      () -> assertTrue(events.size() >= REQUESTS, "at-least-once: a repeat is allowed"));
   }
 
   /**
    * The numbers are random, so the mix of even and odd is not defined. (A WireMock scenario
    * cannot hand out numbers to simultaneous requests: some of them would get no answer at all.)
-   * So only what holds whichever way it falls is checked: no error, at most one successful
-   * payment, an answer for every stored payment and an event for every stored payment.
+   * So only what holds whichever way it falls is checked: every request is accepted, at most one
+   * payment succeeds, every payment is completed and has an event.
    */
   @RepeatedTest(5)
   void parallelPaymentsWithMixedNumbersNeverMakeMoreThanOneSuccess(RepetitionInfo info)
@@ -89,21 +130,20 @@ class PaymentConcurrencyIntegrationTest extends AbstractIntegrationTest {
     RandomApiStub.answersWithRandomNumbers(200);
 
     List<MockHttpServletResponse> answers = runTogether(payersOf(orderId));
+    int completed = completePending();
+    sendEvents();
 
     List<Integer> statuses = answers.stream().map(MockHttpServletResponse::getStatus).toList();
-    long created = statuses.stream().filter(status -> status == CREATED).count();
     long successes = documentsOf(orderId, "SUCCESS");
-    long successAnswers = answers.stream()
-      .filter(answer -> answer.getStatus() == CREATED && isSuccess(answer)).count();
-    List<ConsumerRecord<String, String>> events = publishedEventsOf(orderId);
     assertAll(
-      () -> assertTrue(statuses.stream().allMatch(status -> status == CREATED
-          || status == CONFLICT), String.format("only 201 and 409 are allowed: %s", statuses)),
+      () -> assertTrue(statuses.stream().allMatch(status -> status == ACCEPTED),
+        String.format("only 202 is allowed: %s", statuses)),
+      () -> assertEquals(REQUESTS, documentsOf(orderId, null)),
+      () -> assertEquals(REQUESTS, completed),
       () -> assertTrue(successes <= 1, "an order is paid at most once"),
-      () -> assertEquals(successes, successAnswers, "the answers tell what the database holds"),
-      () -> assertEquals(created, documentsOf(orderId, null),
-        "every 201 is one stored payment and every stored payment was answered with a 201"),
-      () -> assertEquals(created, events.size(), "an event for every stored payment"));
+      () -> assertEquals(0, documentsOf(orderId, "PENDING")),
+      () -> assertEquals(REQUESTS, publishedEventsOf(orderId).size(),
+        "an event for every completed payment"));
   }
 
   /** Eight payers: Anna and Boris take turns, so different users race for the same order. */
@@ -120,21 +160,28 @@ class PaymentConcurrencyIntegrationTest extends AbstractIntegrationTest {
     return () -> mockMvc.perform(request).andReturn().getResponse();
   }
 
+  private static List<Callable<Integer>> workers(Callable<Integer> work) {
+    List<Callable<Integer>> tasks = new ArrayList<>();
+    for (int i = 0; i < REQUESTS; i++) {
+      tasks.add(work);
+    }
+    return tasks;
+  }
+
   /** Runs the tasks on separate threads, starts them at the same moment and collects answers. */
-  private static List<MockHttpServletResponse> runTogether(
-    List<Callable<MockHttpServletResponse>> tasks) throws Exception {
+  private static <T> List<T> runTogether(List<Callable<T>> tasks) throws Exception {
     ExecutorService executor = Executors.newFixedThreadPool(tasks.size());
     CyclicBarrier barrier = new CyclicBarrier(tasks.size());
     try {
-      List<Future<MockHttpServletResponse>> futures = new ArrayList<>();
-      for (Callable<MockHttpServletResponse> task : tasks) {
+      List<Future<T>> futures = new ArrayList<>();
+      for (Callable<T> task : tasks) {
         futures.add(executor.submit(() -> {
           barrier.await(30, TimeUnit.SECONDS);
           return task.call();
         }));
       }
-      List<MockHttpServletResponse> answers = new ArrayList<>();
-      for (Future<MockHttpServletResponse> future : futures) {
+      List<T> answers = new ArrayList<>();
+      for (Future<T> future : futures) {
         answers.add(future.get(60, TimeUnit.SECONDS));
       }
       return answers;
@@ -150,21 +197,5 @@ class PaymentConcurrencyIntegrationTest extends AbstractIntegrationTest {
       filter.append("status", status);
     }
     return mongoTemplate.getCollection(PAYMENTS).countDocuments(filter);
-  }
-
-  private static boolean isTheRefusal(MockHttpServletResponse answer) {
-    try {
-      return detailOf(answer).endsWith(" is already paid");
-    } catch (Exception e) {
-      return false;
-    }
-  }
-
-  private static boolean isSuccess(MockHttpServletResponse answer) {
-    try {
-      return "SUCCESS".equals(JsonPath.read(bodyOf(answer), "$.status"));
-    } catch (Exception e) {
-      return false;
-    }
   }
 }

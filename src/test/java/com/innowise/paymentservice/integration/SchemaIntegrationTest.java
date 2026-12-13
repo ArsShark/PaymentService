@@ -3,10 +3,14 @@ package com.innowise.paymentservice.integration;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.innowise.paymentservice.config.MongoMigration;
+import com.innowise.paymentservice.migration.AllowPendingPayments;
+import com.innowise.paymentservice.migration.CreatePaymentsCollection;
+import com.innowise.paymentservice.migration.CreatePaymentsIndexes;
+import com.innowise.paymentservice.migration.CreateUnpublishedIndex;
 import com.innowise.paymentservice.entity.Payment;
 import com.innowise.paymentservice.entity.PaymentStatus;
 import com.mongodb.MongoWriteException;
@@ -28,7 +32,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.springframework.beans.factory.annotation.Autowired;
 
 /**
  * Proves the schema of the collection {@code payments} on a real MongoDB: the validator, the
@@ -45,9 +48,6 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
 
   /** MongoDB error code: a unique index already holds the key. */
   private static final int DUPLICATE_KEY = 11000;
-
-  @Autowired
-  private MongoMigration mongoMigration;
 
   private MongoCollection<Document> payments() {
     return mongoTemplate.getCollection(PAYMENTS);
@@ -99,13 +99,27 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
     assertAll(
       () -> assertEquals(Set.of("_id_", "idx_payments_user_id_timestamp",
         "idx_payments_order_id_timestamp", "idx_payments_status_timestamp",
-        "uq_payments_order_id_success"), indexes.keySet()),
+        "uq_payments_order_id_success", "idx_payments_unpublished"), indexes.keySet()),
       () -> assertEquals(new Document("user_id", 1).append("timestamp", -1),
         indexes.get("idx_payments_user_id_timestamp").get("key")),
       () -> assertEquals(new Document("order_id", 1).append("timestamp", -1),
         indexes.get("idx_payments_order_id_timestamp").get("key")),
       () -> assertEquals(new Document("status", 1).append("timestamp", -1),
-        indexes.get("idx_payments_status_timestamp").get("key")));
+        indexes.get("idx_payments_status_timestamp").get("key")),
+      () -> assertEquals(new Document("timestamp", 1),
+        indexes.get("idx_payments_unpublished").get("key")));
+  }
+
+  /** The outbox index holds only the payments whose event is not sent: it stays small. */
+  @Test
+  void theOutboxIndexIsPartialAndCoversOnlyPaymentsWhoseEventIsNotSent() {
+    Document index = indexesByName().get("idx_payments_unpublished");
+
+    assertAll(
+      () -> assertNotNull(index),
+      () -> assertEquals(new Document("event_published", false),
+        index.get("partialFilterExpression")),
+      () -> assertNull(index.get("unique")));
   }
 
   @Test
@@ -120,18 +134,35 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
   }
 
   @Test
-  void theChangelogIsRecordedAndApplyingItAgainChangesNothing() {
-    long recorded = mongoTemplate.getCollection("DATABASECHANGELOG").countDocuments();
+  void theChangeUnitsAreRecordedAndRunningTheWholeSequenceAgainChangesNothing() {
+    Document filter = new Document("changeId", new Document("$in", List.of(
+      "create-payments-collection", "create-payments-indexes", "allow-pending-payments",
+      "create-unpublished-index")));
+    long recorded = mongoTemplate.getCollection("mongockChangeLog").countDocuments(filter);
     Set<String> indexNames = indexesByName().keySet();
+    Document validator = validatorOfTheCollection();
 
-    mongoMigration.afterPropertiesSet();
+    // The upgrade path: a collection that exists (it was created by Liquibase before) is
+    // changed in place, never created again. The units run in their order: the last validator
+    // is the one of unit 003, so running 001 alone would put an older one back.
+    new CreatePaymentsCollection().execute(mongoTemplate);
+    new CreatePaymentsIndexes().execute(mongoTemplate);
+    new AllowPendingPayments().execute(mongoTemplate);
+    new CreateUnpublishedIndex().execute(mongoTemplate);
 
     assertAll(
-      // One entry per changeSet (001 and 002).
-      () -> assertEquals(2, recorded),
-      () -> assertEquals(recorded,
-        mongoTemplate.getCollection("DATABASECHANGELOG").countDocuments()),
-      () -> assertEquals(indexNames, indexesByName().keySet()));
+      // One entry per change unit; the entries of Mongock itself have other ids.
+      () -> assertEquals(4, recorded),
+      () -> assertEquals(indexNames, indexesByName().keySet()),
+      () -> assertEquals(validator, validatorOfTheCollection()));
+  }
+
+  private Document validatorOfTheCollection() {
+    Document info = mongoTemplate.getDb().runCommand(new Document("listCollections", 1)
+      .append("filter", new Document("name", PAYMENTS)));
+    Document options = info.get("cursor", Document.class).getList("firstBatch", Document.class)
+      .get(0).get("options", Document.class);
+    return options.get("validator", Document.class);
   }
 
   @Test
@@ -202,6 +233,17 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
     assertEquals(1, payments().countDocuments());
   }
 
+  /** A payment is accepted as PENDING, and gets the two fields of its life when it is completed. */
+  @Test
+  void theValidatorAcceptsAPendingPaymentAndACompletedOneWithTheOutboxFields() {
+    payments().insertOne(validDocument().append("status", "PENDING")
+      .append("event_published", false));
+    payments().insertOne(document(2L, "SUCCESS").append("event_published", true)
+      .append("completed_at", new Date()));
+
+    assertEquals(2, payments().countDocuments());
+  }
+
   @ParameterizedTest(name = "{0}")
   @MethodSource("invalidDocuments")
   void theValidatorRefusesADocumentOfAnotherShape(String description, Document invalid) {
@@ -221,7 +263,11 @@ class SchemaIntegrationTest extends AbstractIntegrationTest {
         validDocument().append("payment_amount", decimal("0.00"))),
       Arguments.of("the amount is negative",
         validDocument().append("payment_amount", decimal("-1.00"))),
-      Arguments.of("the status is unknown", validDocument().append("status", "PENDING")),
+      Arguments.of("the status is unknown", validDocument().append("status", "REFUNDED")),
+      Arguments.of("the outbox flag is a string",
+        validDocument().append("event_published", "false")),
+      Arguments.of("the completion time is a string",
+        validDocument().append("completed_at", "2026-11-13T10:00:00Z")),
       Arguments.of("the order id is an int32", validDocument().append("order_id", 1)),
       Arguments.of("the timestamp is a string",
         validDocument().append("timestamp", "2026-11-13T10:00:00Z")),

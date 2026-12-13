@@ -5,6 +5,7 @@ import com.innowise.paymentservice.TestKeys;
 import com.innowise.paymentservice.TestTokens;
 import com.innowise.paymentservice.TestcontainersConfiguration;
 import com.innowise.paymentservice.messaging.KafkaTopics;
+import com.innowise.paymentservice.service.PaymentProcessor;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -53,7 +54,9 @@ import org.springframework.test.web.servlet.result.MockMvcResultMatchers;
  * Kafka is never emptied: a test that reads it looks for the records of its own key.
  */
 @Tag("integration")
-@SpringBootTest
+// The background steps of the payments run only when a test calls them (PaymentProcessor), so no
+// test depends on a timer.
+@SpringBootTest(properties = "app.jobs.enabled=false")
 @AutoConfigureMockMvc
 @Import({TestcontainersConfiguration.class, TestClockConfiguration.class,
   TestSecurityConfiguration.class})
@@ -96,6 +99,9 @@ abstract class AbstractIntegrationTest {
   protected MutableClock clock;
 
   @Autowired
+  protected PaymentProcessor paymentProcessor;
+
+  @Autowired
   protected MongoTemplate mongoTemplate;
 
   /** The producer of the application, for tests that must be sure that a send is over. */
@@ -130,6 +136,26 @@ abstract class AbstractIntegrationTest {
     kafkaTemplate.flush();
     return KafkaTestReader.readAllByKey(kafkaBootstrapServers, KafkaTopics.PAYMENT_EVENTS,
       String.valueOf(orderId), Duration.ofSeconds(30));
+  }
+
+  /**
+   * Completes the pending payments now, like the timer of the application does (the timers are
+   * off in the tests). The time of the completion is the time of {@link #clock}.
+   *
+   * @return how many payments were completed
+   */
+  protected int completePending() {
+    return paymentProcessor.processPending(100);
+  }
+
+  /**
+   * Sends the events of the completed payments now. Every record is confirmed by the broker
+   * when this returns, so a test that reads the topic afterwards sees it.
+   *
+   * @return how many events were sent and marked as sent
+   */
+  protected int sendEvents() {
+    return paymentProcessor.publishCompleted(100);
   }
 
   /**

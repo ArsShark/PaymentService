@@ -136,11 +136,11 @@ configs:
       // /docker-entrypoint-initdb.d. The image has already created the administrator from
       // MONGO_INITDB_ROOT_USERNAME and MONGO_INITDB_ROOT_PASSWORD. This script creates the user of the
       // application with the least privilege that it needs, on ONE database:
-      //   - the built-in role readWrite: create the collection and its indexes (the Liquibase changelog
-      //     does) and read and write documents;
-      //   - the one action collMod on top of it. Liquibase itself needs it: it applies a validator to
-      //     its own history collection, DATABASECHANGELOG, and readWrite does not include collMod (it
-      //     belongs to dbAdmin, which also allows dropping the database).
+      //   - the built-in role readWrite: create the collection, its indexes and the collections of
+      //     Mongock (the change units do), and read and write documents;
+      //   - the one action collMod on top of it. The change units need it: they set the validator of
+      //     the collection payments (and change it in a later unit), and readWrite does not include
+      //     collMod (it belongs to dbAdmin, which also allows dropping the database).
       // The user cannot create users, drop the database or touch another database.
       //
       // The role and the user are created in the database "admin", so the authentication database stays

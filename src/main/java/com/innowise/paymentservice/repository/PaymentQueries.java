@@ -1,7 +1,10 @@
 package com.innowise.paymentservice.repository;
 
 import com.innowise.paymentservice.entity.Payment;
+import com.innowise.paymentservice.entity.PaymentStatus;
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 
@@ -65,6 +68,52 @@ public interface PaymentQueries {
    * @return {@code true} if a successful payment of the order exists
    */
   boolean hasSuccessfulPayment(long orderId);
+
+  /**
+   * Gives a pending payment its final status, once. The update is conditional ({@code status} is
+   * still {@code PENDING}) and atomic, so a payment is completed by one caller only; the others
+   * get an empty result. The same update marks the event as not sent yet
+   * ({@code event_published = false}), so the status and the outbox flag change together in one
+   * document, which MongoDB writes atomically (no transaction is needed).
+   *
+   * <p>A {@code SUCCESS} for an order that already has one is refused by the unique index
+   * {@code uq_payments_order_id_success}: the caller gets a
+   * {@link org.springframework.dao.DuplicateKeyException} and the payment stays pending.
+   *
+   * @param id          the id of the payment
+   * @param status      the final status, {@code SUCCESS} or {@code FAILED}
+   * @param completedAt when the payment was completed; milliseconds only
+   * @return the completed payment, or empty if there is no pending payment with this id
+   * @throws IllegalArgumentException if {@code status} is {@code PENDING}
+   * @throws org.springframework.dao.DuplicateKeyException if the order has a successful payment
+   */
+  Optional<Payment> complete(String id, PaymentStatus status, Instant completedAt);
+
+  /**
+   * Finds the oldest pending payments, oldest first (the id breaks a tie).
+   *
+   * @param limit how many at most
+   * @return the payments; empty if none waits
+   */
+  List<Payment> findPending(int limit);
+
+  /**
+   * Finds the oldest completed payments whose event is not sent yet, oldest first. A payment
+   * made before the outbox flag existed has no flag and is never returned.
+   *
+   * @param limit how many at most
+   * @return the payments; empty if every event is sent
+   */
+  List<Payment> findUnpublished(int limit);
+
+  /**
+   * Marks the event of a payment as sent. The update is conditional too: only a payment whose
+   * flag is {@code false} changes, so a second call (another instance, a retry) changes nothing.
+   *
+   * @param id the id of the payment
+   * @return {@code true} if this call changed the flag
+   */
+  boolean markPublished(String id);
 
   /**
    * Adds up the successful payments of one user in a period.

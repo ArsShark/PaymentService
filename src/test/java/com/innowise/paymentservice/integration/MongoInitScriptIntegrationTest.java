@@ -5,7 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.innowise.paymentservice.config.MongoMigration;
+import com.innowise.paymentservice.migration.CreatePaymentsCollection;
+import com.innowise.paymentservice.migration.CreatePaymentsIndexes;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCredential;
 import com.mongodb.MongoException;
@@ -13,6 +14,7 @@ import com.mongodb.ServerAddress;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.IndexOptions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -21,7 +23,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.springframework.mock.env.MockEnvironment;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.DockerImageName;
@@ -37,10 +40,11 @@ import org.testcontainers.utility.MountableFile;
  * context. The shared container of the other tests was started without the script, and the
  * script runs only on the first start of an empty data directory, so it cannot be tested there.
  * What matters is that the least-privilege user (readWrite plus collMod) can do what the
- * application does at startup (the Liquibase changelog creates the collection with its validator
- * and its indexes, and Liquibase puts a validator on its own history collection) and nothing
- * more. The tests of the application itself use the administrator and cannot show a missing
- * right: the first run of this test found that readWrite alone is not enough.
+ * application does at startup (the change units of Mongock create the collection with its
+ * validator and its indexes or change the validator of an existing collection, and Mongock keeps
+ * its own history and lock collections) and nothing more. The tests of the application itself use
+ * the administrator and cannot show a missing right: the first run of this test found that
+ * readWrite alone is not enough.
  */
 @Tag("integration")
 class MongoInitScriptIntegrationTest {
@@ -87,30 +91,37 @@ class MongoInitScriptIntegrationTest {
   }
 
   @Test
-  void theUserOfTheApplicationCanApplyTheChangelog() {
-    MockEnvironment environment = new MockEnvironment()
-      .withProperty("spring.mongodb.host", mongo.getHost())
-      .withProperty("spring.mongodb.port", String.valueOf(mongo.getMappedPort(PORT)))
-      .withProperty("spring.mongodb.database", DATABASE)
-      .withProperty("spring.mongodb.username", APP_USERNAME)
-      .withProperty("spring.mongodb.password", APP_PASSWORD)
-      .withProperty("spring.mongodb.authentication-database", "admin");
-
-    new MongoMigration(environment).afterPropertiesSet();
-
+  void theUserOfTheApplicationCanRunTheChangeUnitsAndMongocksOwnCollections() {
     try (MongoClient client = clientOf(APP_USERNAME, APP_PASSWORD, "admin")) {
+      MongoTemplate template =
+        new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, DATABASE));
       MongoDatabase database = client.getDatabase(DATABASE);
+
+      // What the units do on a new database, and again on the database that they already changed
+      // (the upgrade of a collection that Liquibase created): collMod must be allowed.
+      new CreatePaymentsCollection().execute(template);
+      new CreatePaymentsIndexes().execute(template);
+      new CreatePaymentsCollection().execute(template);
+      new CreatePaymentsIndexes().execute(template);
+      // What Mongock itself needs: its history and its lock, with a unique index.
+      database.createCollection("mongockChangeLog");
+      database.getCollection("mongockChangeLog")
+        .createIndex(new Document("executionId", 1).append("changeId", 1).append("author", 1),
+          new IndexOptions().unique(true));
+      database.createCollection("mongockLock");
+      database.getCollection("mongockLock").insertOne(new Document("key", "lock"));
+
       List<String> collections = database.listCollectionNames().into(new ArrayList<>());
       List<String> indexNames = new ArrayList<>();
       database.getCollection("payments").listIndexes()
         .forEach(index -> indexNames.add(index.getString("name")));
       assertAll(
         () -> assertTrue(collections.contains("payments"), collections::toString),
-        // The index of _id and the four of the changelog.
+        // The index of _id and the four of the unit.
         () -> assertEquals(5, indexNames.size(), indexNames::toString),
         () -> assertTrue(indexNames.contains("uq_payments_order_id_success")),
-        // The history of Liquibase is written by the same user.
-        () -> assertEquals(2, database.getCollection("DATABASECHANGELOG").countDocuments()));
+        () -> assertTrue(collections.contains("mongockChangeLog"), collections::toString),
+        () -> assertTrue(collections.contains("mongockLock"), collections::toString));
     }
   }
 

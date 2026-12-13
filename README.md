@@ -12,7 +12,7 @@ system with the Authentication Service, the API Gateway, the User Service and th
 ## Stack
 
 - Java 21, Spring Boot 4.1.1 (Spring MVC, Spring Data MongoDB)
-- MongoDB 8 with Liquibase migrations (extension `liquibase-mongodb`)
+- MongoDB 8 with Mongock migrations (change units, `mongock-springboot-v3`)
 - Apache Kafka 4 (KRaft, Spring for Apache Kafka): the event of every payment, JSON
 - Bean Validation, MapStruct, `RestClient` for the call to the random number service
 - Log4j2 (SLF4J API in the code)
@@ -48,11 +48,11 @@ every default.
 | `LOG_DIR` | `logs` | folder of the log files |
 
 Credentials are never stored in the repository. The application is configured with host, port
-and database, not with `spring.mongodb.uri`: the Liquibase migration reads the same settings.
+and database, not with `spring.mongodb.uri`.
 
 There is no `INTERNAL_API_KEY`: the service has no internal endpoints and calls no internal
 endpoint of another service. Fixed in `application.yml`: at most 100 items per page and
-`server.forward-headers-strategy: framework`, so that the `Location` of a created payment follows
+`server.forward-headers-strategy: framework`, so that the `Location` of an accepted payment follows
 the address of the client behind the API Gateway.
 
 ### Spring profiles
@@ -82,7 +82,7 @@ port. They need no token, because the kubelet has none, and they answer only
 
 - **Liveness never looks at a store.** An outage of MongoDB must not restart the pods: a
   restart would not repair it.
-- **Readiness includes MongoDB**, because the service cannot answer without it. Kafka is not part of it (a lost event is logged and the payment stays saved), and neither is the random number service (its failure is a 502 or 504 of one request).
+- **Readiness includes MongoDB**, because the service cannot answer without it. Kafka is not part of it (a broker that is down only holds back the events, and the payment stays saved), and neither is the random number service (its failure only leaves the payments `PENDING`).
 - Only these two paths are open (`GET` only). Every other path of Actuator, `/actuator/health`
   included, is not exposed and is denied by the security chain like any unknown path. The
   Gateway does not route `/actuator`.
@@ -115,7 +115,7 @@ Compose network. Port 8084 must be free, so stop the application in the IDE firs
   Compose file in which all services run together is in the Infrastructure repository
   (`https://github.com/ArsShark/Infrastructure`).
 - **The random number service** (`RANDOM_API_URI`, random.org by default) is on the internet: the
-  container needs access to it. Without it a payment is a 502 and nothing is saved.
+  container needs access to it. Without it the payments stay `PENDING`.
 - `docker compose down` keeps the data; `docker compose down -v` deletes it (the MongoDB volume
   and the logs).
 
@@ -125,9 +125,9 @@ The image creates the **administrator** (`MONGO_ROOT_USERNAME`) in the database 
 of `docker/mongodb` then creates the **user of the application** (`MONGO_USERNAME`), also in
 `admin`, with a role `<MONGO_DB>_app` on the one database of the application (`MONGO_DB`). The
 role is the built-in `readWrite` plus the one action `collMod`: the user can create the
-collection and its indexes (the Liquibase changelog does), read and write documents, and change
-the validator of the history collection of Liquibase (`DATABASECHANGELOG`), which `readWrite`
-alone does not allow. It cannot create users, drop the database or touch another database
+collection, its indexes and the collections of Mongock (the change units do), read and write
+documents, and change the validator of the collection (`collMod`), which `readWrite` alone does
+not allow. It cannot create users, drop the database or touch another database
 (least privilege). The application runs as this user, with `MONGO_AUTH_DB=admin` (the default).
 
 The script reaches the container as an inline `configs` entry of `docker-compose.yml`, not as a
@@ -172,22 +172,26 @@ environment variables win over `.env`. In the `docker` profile `.env` is not rea
 
 ## Database
 
-The collection `payments` is created by Liquibase when the application starts
-(`src/main/resources/db/changelog`). Spring Boot has no Liquibase support for MongoDB, so
-`MongoMigration` runs the changelog by hand. It reads the files through the resource loader of
-Spring (`SpringResourceAccessor`) and puts that accessor into the current Liquibase scope, as
-`SpringLiquibase` does: precautions for the executable jar of Spring Boot.
+The collection `payments` is created by Mongock when the application starts. The change units
+are classes of the package `migration` (`@ChangeUnit`), applied in the order of their `order`:
 
-The Liquibase MongoDB extension had a real problem there. When the connection has no `appName`,
-`MongoConnection.getVersion()` builds the URL of its own manifest from the text before the FIRST
-`!` of the URL of its class. In the executable jar the URL is
-`jar:nested:/app/app.jar/!BOOT-INF/lib/liquibase-mongodb.jar!/...`, so the manifest URL has an
-empty nested entry and the loader of Spring Boot fails with `nestedEntryName must not be empty`
-(liquibase-mongodb issue 612). On a plain class path there is one `!` and it works, so the IDE
-and the tests never showed it; only the container did. `MongoDriverProperties` gives the
-connection an `appName`, so the extension never asks for its version. `MongoDriverPropertiesTest`
-pins this contract; the run of the container is the proof, so run it after any change in how
-Liquibase starts.
+| Unit | What it does |
+|---|---|
+| `001` `create-payments-collection` | creates the collection with its validator (the schema below), or sets the validator of an existing collection with `collMod` |
+| `002` `create-payments-indexes` | creates the four indexes with `createIndexes` (a repeated call with the same indexes changes nothing) |
+
+Both units are idempotent, so a database that was created by the Liquibase changelog (the
+previous version of the project) is upgraded in place: the same collection and indexes get the
+same validator and indexes again, and Mongock records the units in its own history. An applied
+unit is never edited: a change of the schema is a new unit with the next `order`.
+
+Mongock keeps its history in the collections `mongockChangeLog` and `mongockLock` of the same
+database and takes a lock while it runs, so two instances never migrate at the same time. It runs
+as an `ApplicationRunner` (after the context is built; a failure stops the start). It is
+switched on in `MongockConfig`, not on the application class: a `@WebMvcTest` slice uses the
+application class as its configuration and must not start the runner. The version 5.5.1 was built
+for Spring Boot 3 and Spring Data MongoDB 4; it runs on Spring Boot 4.1.1 (the tests prove it),
+but Mongock itself is in maintenance mode.
 
 | Field | BSON type | Meaning |
 |---|---|---|
@@ -219,6 +223,10 @@ in `PaymentQueries` (implemented by `PaymentQueriesImpl`).
 | `insert(Payment)` | Saves a new payment and returns it with its id. Never replaces. |
 | `findById(String)` | One payment by its id, or empty. |
 | `findAll(PaymentFilter, Pageable)` | A page of payments; the filter has optional `userId`, `orderId`, `status`, combined with AND. |
+| `complete(String, PaymentStatus, Instant)` | Gives a `PENDING` payment its final status, once: a conditional atomic update that also sets `completed_at` and `event_published = false`; empty if the payment is not pending any more. A `SUCCESS` for an order that already has one throws `DuplicateKeyException`. |
+| `findPending(int)` | The oldest pending payments, oldest first. |
+| `findUnpublished(int)` | The oldest completed payments whose event is not sent (the outbox); payments without the flag are never returned. |
+| `markPublished(String)` | Sets the flag of the outbox once; `false` if it was already set. |
 | `sumOfUser(long, Instant, Instant)` | Total and count of the successful payments of one user in `[from, before)`. |
 | `sumOfAll(Instant, Instant)` | The same for all users (for the administrator). |
 
@@ -245,33 +253,44 @@ Known limits of the data access:
   reads the plan that the server recorded for the real command. The id as the last sort key
   means MongoDB also sorts the matching payments in memory; that is cheap for the payments of
   one user or one order.
-- Writing to the database and then to Kafka are two steps; the insert is not undone if the
-  event cannot be sent (see "Kafka" below).
+- Saving a payment and sending its event are two steps in two systems; the outbox flag in the
+  payment document keeps them together (see "Kafka" below).
 
 ## Service layer
 
 `PaymentService` is a plain class without `@Transactional`: a payment is one document, which
 MongoDB stores atomically, and nothing in the service needs a multi-document transaction.
 
-**Paying an order** (`create`), in this order:
+**A payment has two steps**, the second one after the request has been answered.
+
+*Accepting* (`create`, in the request):
 
 1. The order is checked: if it already has a `SUCCESS` payment the request is refused
-   (`OrderAlreadyPaidException`, 409 in the API) and the random number service is not asked.
-   Without this check a second payment that comes out `FAILED` would be saved, because the
-   unique index covers only `SUCCESS`: the same request would sometimes be a 409 and sometimes a
-   saved `FAILED` payment.
-2. `RandomNumberClient` asks the random number service for one integer from 1 to 100. If the
-   service does not connect or answer in time, nothing is saved (`RandomNumberTimeoutException`,
-   504); if it fails in any other way or answers with something that is not one integer
-   (`RandomNumberUnavailableException`, 502). There is no retry and no circuit breaker.
-3. An even number is `SUCCESS`, an odd one `FAILED`. A declined payment is a normal result and
-   is saved too.
-4. The payment gets the time of the application clock, taken after the number arrived, and is
-   inserted. The unique index has the last word when two requests for one order arrive together:
-   the loser gets the same `OrderAlreadyPaidException`.
-5. The event `CREATE_PAYMENT` with the outcome is sent to Kafka (see "Kafka" below), also for a
-   `FAILED` payment. This step cannot undo the payment: a Kafka outage does not fail the
-   request.
+   (`OrderAlreadyPaidException`, 409 in the API). The check is not a guarantee: two requests can
+   pass it together and both be accepted; the unique index decides later (see below).
+2. The payment is saved with the status `PENDING`, the payer of the caller and the time of the
+   application clock, and the request is answered with **202 Accepted**. The random number
+   service and Kafka are not touched by the request, so a request is as fast as one insert,
+   whatever those two do.
+
+*Completing* (`PaymentProcessor`, on timers, see `PaymentJobs`; every second, one thread each):
+
+3. `processPending`: the oldest `PENDING` payments get their status from the random number
+   service (`RandomNumberClient`, one integer from 1 to 100): an even number is `SUCCESS`, an odd
+   one `FAILED`. The update `PENDING -> SUCCESS/FAILED` is conditional and atomic, and it also
+   sets `completed_at` and the outbox flag `event_published = false` in the same document, so
+   there is no moment in which a payment is completed and its event is forgotten. If the random
+   number service does not help (no answer, an error, garbage) the payment **stays `PENDING`**
+   and is tried again in the next round: a trouble of that service is not a declined payment,
+   and the order must not become `PAYMENT_FAILED` because of it. The round stops at the first
+   trouble.
+4. If two payments of one order are accepted together and both come out `SUCCESS`, the unique
+   index `uq_payments_order_id_success` lets the first in and refuses the second; that payment
+   is then completed as `FAILED`.
+5. `publishCompleted` (the outbox relay): the events of the completed payments whose flag is
+   `false` are sent to Kafka, oldest first, and a payment is marked as sent only after the broker
+   confirmed the record. An event that is not confirmed is sent again in the next round
+   (at-least-once; the Order Service ignores a repeated event). See "Kafka" below.
 
 The payer is the profile id of the caller and never comes from the request body; the same goes
 for the outcome and the time. The service does not check the order or the amount against the
@@ -279,7 +298,7 @@ Order Service: the Order Service does that when it receives the event.
 
 | Method | What it does |
 |---|---|
-| `create(Caller, PaymentRequest)` | pays an order, see above |
+| `create(Caller, PaymentRequest)` | accepts a payment as `PENDING`, see above |
 | `getById(String, Caller)` | the payer or an admin; a payment of somebody else is the same `PaymentNotFoundException` as a missing one |
 | `findAll(PaymentFilter, Pageable)` | every payment that matches the filter (for admins) |
 | `findOwn(long, PaymentFilter, Pageable)` | the same, but the payer of the filter is replaced by the given user |
@@ -288,8 +307,10 @@ Order Service: the Order Service does that when it receives the event.
 
 - **DTOs and MapStruct.** `PaymentRequest` has only `orderId` and `amount` (at least 0.01, two
   decimal places at most, ten integer digits at most: the largest total of an order). `Payment`
-  has no setters, so MapStruct builds it through its constructor; the payer, the outcome and the
+  has no setters, so MapStruct builds it through its constructor; the payer, the status and the
   time are separate parameters of `PaymentMapper.toEntity`, so a request body cannot set them.
+  The only change in the life of a payment is the completion (`PENDING` to `SUCCESS` or
+  `FAILED`), made by one conditional update in the data access.
 - **Totals.** The bounds are cut to milliseconds (all that MongoDB keeps) before they are
   compared, and the cut bounds are returned in the answer. Two bounds that differ only below a
   millisecond are an empty period (`InvalidPeriodException`, 400 in the API).
@@ -309,8 +330,9 @@ Known limits of the service layer:
   fix is a check of the order through an internal endpoint of the Order Service.
 - A payment whose answer is lost and is sent again creates a second payment (or a 409 if the
   first one was a `SUCCESS`).
-- The random number service is a public service with a quota: when it is down or refuses, every
-  payment is a 502 or 504.
+- The random number service is a public service with a quota: when it is down or refuses, the
+  payments stay `PENDING` and are completed when it is back (the clients see `PENDING`, never an
+  error).
 
 ## REST API
 
@@ -319,16 +341,16 @@ The payer of a payment is the profile in the token (`user_id`), never a field of
 
 | Call | Who | Parameters | Answer |
 |---|---|---|---|
-| `POST /api/payments` | `USER`, `ADMIN` with a profile | body `{"orderId": 5, "amount": 24.00}` | 201 with the payment and `Location: /api/payments/<id>`, also when the status is `FAILED` |
+| `POST /api/payments` | `USER`, `ADMIN` with a profile | body `{"orderId": 5, "amount": 24.00}` | 202 Accepted with the payment (status `PENDING`) and `Location: /api/payments/<id>`; read the outcome with `GET` |
 | `GET /api/payments/{id}` | the payer, `ADMIN` | | 200, or 404 |
-| `GET /api/payments` | `ADMIN` | `userId`, `orderId`, `status`, `page`, `size`, `sort` | 200 with a page of the payments of everybody |
-| `GET /api/payments/my` | `USER`, `ADMIN` with a profile | `orderId`, `status`, `page`, `size`, `sort` | 200 with a page of the own payments |
-| `GET /api/payments/my/total` | `USER`, `ADMIN` with a profile | `from`, `before` (required) | 200 `{"total", "count", "from", "before"}` |
-| `GET /api/payments/total` | `ADMIN` | `from`, `before` (required) | 200, the same shape, all payers |
+| `GET /api/payments` | `USER`, `ADMIN` | `userId`, `orderId`, `status`, `page`, `size`, `sort` | 200 with a page of payments. An `ADMIN` sees everybody and may filter by `userId`; a `USER` sees only his own (a `userId` that he sends is replaced by the one of his token; a token without `user_id` is a 403) |
+| `GET /api/payments/users/{userId}/summary` | `ADMIN`, or the `USER` whose `user_id` is `userId` (403 for another user) | `from`, `before` (required) | 200 `{"total", "count", "from", "before"}`: the successful payments of that user |
+| `GET /api/payments/summary` | `ADMIN` | `from`, `before` (required) | 200, the same shape, all payers |
 
-A payment: `{"id", "orderId", "userId", "status": "SUCCESS" or "FAILED", "timestamp", "amount"}`.
-The status comes from the random number service (even is `SUCCESS`), the time from the clock of
-the service. A payment never changes: no call updates or deletes one.
+A payment: `{"id", "orderId", "userId", "status": "PENDING", "SUCCESS" or "FAILED", "timestamp",
+"amount"}`. The status is `PENDING` until the random number service has decided (even is
+`SUCCESS`); `timestamp` is the time of the request, from the clock of the service. No call
+updates or deletes a payment.
 
 - **Amount.** At least `0.01`, at most two decimal places and ten integer digits.
 - **Lists.** 20 per page, at most 100, newest first. `sort` takes `timestamp`, `amount`,
@@ -353,7 +375,6 @@ internal message.
 | 403 | the role or the profile does not allow it (`Access is denied`) |
 | 404 | the payment does not exist, or belongs to somebody else |
 | 409 | the order already has a successful payment |
-| 502, 504 | the random number service gave no answer or none in time; nothing is saved, the client may try again |
 | 500 | anything else, also every failure of the database (constant text; only classes and the name of an index are logged, because a MongoDB message holds the document) |
 
 ### Security
@@ -383,8 +404,9 @@ Known limits of the API:
 
 ## Kafka
 
-After a payment is saved, the service sends the event `CREATE_PAYMENT` to the topic
-`payment-events`; the Order Service reads it and moves the order to `PAID` or `PAYMENT_FAILED`.
+When a payment is completed (`SUCCESS` or `FAILED`), the service sends the event
+`PAYMENT_COMPLETED` to the topic `payment-events`; the Order Service reads it and moves the order
+to `PAID` or `PAYMENT_FAILED`. A payment that is still `PENDING` has no event.
 
 | | |
 |---|---|
@@ -395,7 +417,7 @@ After a payment is saved, the service sends the event `CREATE_PAYMENT` to the to
 ```json
 {
   "eventId": "4d1f8f3e-0c0b-3b52-9c7e-1f6a2d9b7a10",
-  "eventType": "CREATE_PAYMENT",
+  "eventType": "PAYMENT_COMPLETED",
   "paymentId": "65f0c0ffee0123456789abcd",
   "orderId": 5,
   "userId": 7,
@@ -413,9 +435,17 @@ After a payment is saved, the service sends the event `CREATE_PAYMENT` to the to
 - **Producer settings** (`application.yml`): `acks=all` and an idempotent producer (a retry of
   the producer never writes a record twice); `max.block.ms` 2 s, `request.timeout.ms` 5 s,
   `delivery.timeout.ms` 30 s.
-- **The send is asynchronous.** The HTTP thread waits only for the metadata of the topic (at most
-  `max.block.ms`), never for the delivery. The outcome is logged by the callback: INFO with the
-  partition and the offset, or ERROR `Event of payment ... NOT published`.
+- **The outbox.** The payment document carries the flag `event_published`. The completion sets
+  it to `false` in the same update that sets the status; the relay (`PaymentProcessor`) finds the
+  payments with the flag `false` (the partial index `idx_payments_unpublished` keeps that query
+  cheap), sends their events and sets the flag to `true` only after the broker confirmed the
+  record (`PaymentEventPublisher.deliver` waits up to 10 s). A payment made before the flag
+  existed has no flag and is never sent again.
+- **The relay never loses an event, and may repeat one.** If the broker is down or slow, the
+  event stays in the outbox and is sent again every second (one WARN line `not confirmed`, the
+  ids and the class of the cause). A confirmation that comes after the wait may make the same
+  event go out twice. The producer is idempotent, but the Order Service reads an event at least
+  once anyway, so it handles a repeated event idempotently.
 
 How to look at it by hand (PowerShell, MongoDB and Kafka of this README are running, in either
 mode; the commands run inside the container and use its listener `kafka:19092`):
@@ -427,18 +457,14 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-s
 
 Known limits of the events:
 
-- **Saving the payment and sending its event are two steps in two systems.** MongoDB and Kafka
-  cannot take part in one transaction, and there is no outbox. If Kafka cannot be reached, the
-  payment stays saved, the client gets 201, and the event is lost (ERROR in the log with the
-  payment id and the order id). A lost `SUCCESS` event leaves the order `PENDING`, and a second
-  payment of that order is refused (409): repair the order by hand. A lost `FAILED` event is
-  harmless. The event is lost when Kafka is down at the first send after the start of the
-  application (the send gives up after 2 s), when it stays down for longer than 30 s, or when the
-  application stops before the producer has sent the record. A light outbox (a flag on the
-  payment and a relay) would close the gap.
-- The producer retries a record by itself and is idempotent, so a retry never writes it twice.
-  Even so the Order Service reads an event at least once: a crash before it commits its offset
-  makes it read the same event again, so it must handle a repeated event idempotently.
+- The order of the events of one order is kept (oldest payment first, one partition), but a
+  round stops at the first event that is not confirmed, so a broker that is down holds back the
+  events of all orders until it is back.
+- The relay is polling (every second): an event leaves up to about a second after the payment
+  is completed, and a payment is completed up to about a second after the request. Two
+  instances of the service do no harm (the conditional updates decide), only a repeated event.
+- A payment that stays `PENDING` because the random number service is down is not given up:
+  an administrator sees it with `GET /api/payments?status=PENDING`.
 
 ## Tests
 
@@ -455,10 +481,11 @@ integration tests):
 
 | Tests | What they prove |
 |---|---|
-| `PaymentServiceTest` | Mockito, a fixed clock: the parity rule, the payer, the time and the scale of the amount, the order that is already paid (the random number service is not asked), both kinds of duplicate key, a failing random number service saves nothing, ownership, the forced owner of a list, the periods |
+| `PaymentServiceTest` | Mockito, a fixed clock: the accepted payment (status `PENDING`, the payer, the time and the scale of the amount), the order that is already paid, ownership, the forced owner of a list, the periods |
+| `PaymentProcessorTest` | Mockito, a fixed clock: the parity rule (also below zero), the completion with the time of the clock, a trouble of the random number service leaves the payments pending and ends the round, a success that the unique index refuses becomes `FAILED`, any other duplicate key is not hidden, the relay (a confirmed event is marked, an unconfirmed one stays and ends the round) |
 | `RandomNumberClientTest` | WireMock: the request on the wire, every usable and unusable answer, every error status, broken connections, a refused connection, a timeout |
-| `PaymentEventMapperTest` | the event of a payment: the facts, the amount as text with two decimal places, the stable event id |
-| `PaymentEventPublisherTest` | Mockito: topic, key and value of the send; no failure of Kafka (at once or later) or of the mapping reaches the caller |
+| `PaymentEventMapperTest` | the event of a payment: the facts, the amount as text with two decimal places, the stable event id, `occurredAt` is the moment of the completion |
+| `PaymentEventPublisherDeliverTest` | Mockito: only a confirmed record is delivered; a refusal, a timeout, an interrupted wait and a send that throws are `false` and never an exception |
 | `PaymentMapperTest`, `PaymentRequestValidationTest`, `RandomApiPropertiesTest`, `ClockConfigTest`, `CallerTest`, `PaymentFilterTest` | the pieces on their own |
 | `DockerComposeFilesTest` | the Compose files without Docker: the inline init script equals `docker/mongodb/01-create-app-user.js`, the script has no dollar sign (Compose would interpolate it), MongoDB gets it in the directory of the image, and no service mounts a path of the host |
 | `SpringProfilesTest` | the configuration files without Spring: the defaults of `local` and `docker`, the override by environment variables, the same keys in both profiles (the import of `.env` only in `local`), no credentials, and the random number service as the only URL of `application.yml` |
@@ -470,6 +497,7 @@ integration tests):
 | `GlobalExceptionHandlerTest`, `TypeMismatchHandlingTest`, `SortWhitelistTest`, `PageResponseTest` | the answers to errors, the sort names, the page |
 | `SecurityIntegrationTest` | real tokens through the whole application: every bad token looks like no token, the clock decides the expiry, no default user, an unknown path is never a 404 |
 | `ApiSecurityIntegrationTest` | the endpoints with real tokens and a real MongoDB: whose payments a caller sees, a foreign payment looks like a missing one, the totals, a refused payment stores nothing |
+| `PaymentCompletionIntegrationTest` | the life of a pending payment on a real MongoDB: the conditional completion (once, by one caller), the second `SUCCESS` of an order refused by the index, the pending payments oldest first, the outbox (only completed payments whose event is not sent; payments without the flag never), the flag set once, the plan of the outbox query |
 | `PaymentSuccessCheckIntegrationTest`, `QueryPlanIntegrationTest` | the check for a successful payment against a real MongoDB, and that it uses an index |
 | `KafkaTopicIntegrationTest` | the application creates `payment-events` with 3 partitions and 1 replica |
 | `PaymentEventPublisherIntegrationTest` | the record on a real broker: key, no Java type header, the JSON of the contract; the events of one order stay in one partition in order |
@@ -480,24 +508,26 @@ server instead of the random number service, see `RandomApiStub`):
 | Tests | What they prove |
 |---|---|
 | `RandomApiStubIntegrationTest` | the shared context talks to the stub and never to the real service; the stub itself (numbers in order, delays, errors, broken connections, a request nobody stubbed is a failure) |
-| `PaymentApiIntegrationTest` | a payment from the request to the document: the parity rule (also below zero and at the limits of a `long`), the stored types and the time of the clock, a failed payment that leaves the order open, a paid order refused before the random number service is asked, a 502 for every kind of failure of the service, a 504 with the real read timeout, invalid bodies and a wrong content type, fields that a client adds are ignored, reading back and totalling what was paid |
-| `PaymentEventFlowIntegrationTest` | the topic is read to its end: the key, no Java type header, the eight fields of the contract, the stable event id, the order of the events of one order; a paid order, a failing random number service, an invalid body and a caller without a profile send no event |
-| `ForwardedHeadersIntegrationTest` | the `Location` of a created payment follows the `X-Forwarded-*` headers of the Gateway |
-| `PaymentConcurrencyIntegrationTest` | eight parallel payments of one order, repeated five times: with the answer delayed so that the unique index decides, exactly one 201, seven 409, one document and one event; with mixed numbers, only what holds whichever way the requests interleave |
+| `PaymentApiIntegrationTest` | a payment in its two steps: the request answers 202 with `PENDING`, stores it with the time of the clock and never asks the random number service; the completion by the parity rule (also below zero and at the limits of a `long`) with its own time; a failed payment that leaves the order open; a paid order refused at once; two payments accepted together (the first `SUCCESS` wins, the other is `FAILED`); every kind of failure of the random number service leaves the payment pending until the service is back |
+| `PaymentEventFlowIntegrationTest` | the topic is read to its end: an accepted or a completed payment has no event until the relay runs; then the key, no Java type header, the eight fields of the contract, the stable event id, `occurredAt` of the completion, the order of the events of one order, no repeat by the relay; a refused payment, a failing random number service, an invalid body, a caller without a profile and a payment from before the outbox send no event |
+| `ForwardedHeadersIntegrationTest` | the `Location` of an accepted payment follows the `X-Forwarded-*` headers of the Gateway |
+| `PaymentConcurrencyIntegrationTest` | eight parallel payments of one order, repeated five times: all are accepted, exactly one succeeds and seven are `FAILED`, one event per payment; eight workers that complete at the same moment complete every payment once, and eight relays lose no event (a repeat is allowed); with mixed numbers, only what holds whichever way it falls |
 | `ApiSecretsNotLoggedIntegrationTest` | one run with every kind of success and refusal, then no token, email, address of the key set or of the random number service, database password, duplicate key text or value of a refused request is in the log |
-| `MongoInitScriptIntegrationTest` | an empty `mongo:8` container with the init script, like Compose starts it (own container, no Spring context): the user of the application applies the Liquibase changelog, cannot touch another database and cannot create users, even with a password full of special characters |
-| `KafkaOutageIntegrationTest` | the broker is paused: the payment is answered and saved, the HTTP thread is not held, one line at ERROR level names the payment, the order and the class of the cause; the producer works again after the resume |
+| `MongoInitScriptIntegrationTest` | an empty `mongo:8` container with the init script, like Compose starts it (own container, no Spring context): the user of the application runs the change units, cannot touch another database and cannot create users, even with a password full of special characters |
+| `KafkaOutageIntegrationTest` | the broker is paused: a request is still accepted at once, the relay says once that the event was not confirmed (ids and the class of the cause, no address), the event stays in the outbox, and after the resume it reaches the topic and is marked as sent |
 
-`PaymentApiIntegrationTest` (a 504 takes as long as the read timeout, 5 s),
-`ApiSecretsNotLoggedIntegrationTest` (it contains a 504 too) and `KafkaOutageIntegrationTest`
-(the delivery timeout of the producer is 30 s) wait for real timeouts, so the integration tests
-take a few minutes.
+`PaymentApiIntegrationTest` (a random number service that does not answer takes as long as the
+read timeout, 5 s), `ApiSecretsNotLoggedIntegrationTest` (it contains such a round too) and
+`KafkaOutageIntegrationTest` (the relay waits 10 s for a confirmation) wait for real timeouts,
+so the integration tests take a few minutes. The timers of the payments are switched off in the
+tests (`app.jobs.enabled=false`); a test calls `completePending()` and `sendEvents()` itself.
 
 ### Which test covers which method of the service layer
 
 | Method | Unit tests (`PaymentServiceTest`) | Through the application |
 |---|---|---|
-| `create` | outcome by parity, payer, time, scale, a paid order, both kinds of duplicate key, a failing random number service | `PaymentApiIntegrationTest`, `PaymentEventFlowIntegrationTest`, `PaymentConcurrencyIntegrationTest`, `KafkaOutageIntegrationTest` |
+| `create` | payer, time, scale, status `PENDING`, a paid order | `PaymentApiIntegrationTest`, `PaymentEventFlowIntegrationTest`, `PaymentConcurrencyIntegrationTest` |
+| `PaymentProcessor` (`processPending`, `publishCompleted`) | `PaymentProcessorTest`, `PaymentEventPublisherDeliverTest` | `PaymentApiIntegrationTest`, `PaymentEventFlowIntegrationTest`, `PaymentConcurrencyIntegrationTest`, `KafkaOutageIntegrationTest`, `PaymentCompletionIntegrationTest` |
 | `getById` | own, foreign, missing, admin | `ApiSecurityIntegrationTest`, `PaymentApiIntegrationTest` |
 | `findAll`, `findOwn` | the filter, the forced owner | `ApiSecurityIntegrationTest`, `PaymentApiIntegrationTest` |
 | `totalOfUser`, `totalOfAll` | the periods, a missing bound | `ApiSecurityIntegrationTest`, `PaymentApiIntegrationTest` |
@@ -526,7 +556,7 @@ The workflow `.github/workflows/ci.yml` (GitHub Actions) runs on every push, on 
 | `build`  | Upload reports                        | JUnit and JaCoCo reports as the artifact `reports` (kept 14 days) |
 | `docker` | Build the image                       | builds the image from the `Dockerfile` into the Docker daemon of the runner, on every run (after `build` succeeded) |
 | `docker` | Start the service with MongoDB and Kafka | starts that image with the `docker-compose.yml` of the repository and a `.env` made from `.env.example`, and waits until the services run and MongoDB and Kafka are healthy |
-| `docker` | Wait for the application, Check the container and the topic | a request without a token is answered with the 401 of the security chain (so the context started and the Liquibase changelog ran), the process runs as the user `app`, the topic `payment-events` exists |
+| `docker` | Wait for the application, Check the container and the topic | a request without a token is answered with the 401 of the security chain (so the context started and the Mongock change units ran), the process runs as the user `app`, the topic `payment-events` exists |
 | `docker` | Show the logs, Stop the service       | the logs of the containers on a failure; the containers and their volumes are always removed |
 | `docker` | Push the image                        | the same layers from the cache of the build step; only on pushes to `main` or on a manual run with `publish` ticked |
 
@@ -549,7 +579,7 @@ placeholders of `.env.example` are enough):
 docker build -t payment-service:dev .
 Copy-Item .env.example .env
 docker compose up -d --no-build --wait --wait-timeout 180
-curl.exe --noproxy "*" -i http://localhost:8084/api/payments/my      # 401
+curl.exe --noproxy "*" -i http://localhost:8084/api/payments        # 401
 docker compose exec -T app id -un                                    # app
 docker compose down -v
 ```
@@ -583,7 +613,7 @@ GitHub-owned `actions/*` stay on a major tag.
 | The step "Code analysis" fails with an authorization error | `SONAR_TOKEN`, `SONAR_ORGANIZATION` or `SONAR_PROJECT_KEY` is missing or wrong, or Automatic Analysis is still switched on in the SonarQube Cloud project. |
 | The step "Code analysis" fails after the analysis | The quality gate failed. Open the link in the log, fix the issue or, for a rule that does not apply (for example "CSRF protection is disabled": the API is stateless, the token is in a header and there are no cookies), set the status in SonarQube Cloud to Accepted with a reason. |
 | A step fails with `toomanyrequests` | Docker Hub limits the anonymous pulls of `mongo:8` and `apache/kafka:4.2.0` (the tests and the check of the image both pull them). Re-run the job. |
-| "Start the service with MongoDB and Kafka" fails | Read the step "Show the logs of the containers". The usual causes are the ones of "Troubleshooting" below: the init script of MongoDB, the changelog, the address of Kafka. |
+| "Start the service with MongoDB and Kafka" fails | Read the step "Show the logs of the containers". The usual causes are the ones of "Troubleshooting" below: the init script of MongoDB, the change units, the address of Kafka. |
 | "Start the service" fails with an unknown key `configs` or `content` | `docker compose` of the runner is older than 2.23.1 (the first line of the step prints its version). |
 | "Wait for the application" ends with the status `000` | Nothing listens on 8084: the application stopped or is still starting after two minutes; the logs are printed after the failure. |
 | `docker pull` of the image is denied | The package is private. Make it public in the package settings of the repository owner. |
@@ -601,14 +631,12 @@ GitHub-owned `actions/*` stay on a major tag.
 | `required variable MONGO_ROOT_PASSWORD is missing a value` (or another `MONGO_*`) | `.env` has no such line (copy `.env.example`) or Compose runs in another folder; a variable set in the shell wins over `.env` |
 | `port is already allocated` or `address already in use` for 8084 | the application still runs in the IDE |
 | In the container every call is a 401 and the log has `A token could not be verified` | the Authentication Service does not run on the host (8081), or the Windows firewall blocks the connection from Docker to its Java process (allow Java), or `.env` sets a `localhost` address in `AUTH_JWKS_URI` |
-| In the container a payment is a 502 `The random number service is not available` | the container has no access to the internet, or the quota of random.org is used up; a stand-in service can be set with `RANDOM_API_URI` |
-| `Applying the MongoDB changelog failed: ... IllegalArgumentException: nestedEntryName must not be empty` (only in the container) | `MongoConnection.getVersion()` of the Liquibase MongoDB extension fails on the nested jar of Spring Boot unless the connection has an `appName`: `MongoDriverProperties` gives it one. If the message comes back, the frames after `where:` name the class: see the section Database |
-| `Applying the MongoDB changelog failed: ... | where: <frames>` | the text after `where:` is the first frames of the innermost cause (names of code only, never messages): they say which class of which library failed. Send them when a startup failure is unclear |
-| `Applying the MongoDB changelog failed: ... timed out` | MongoDB is not running or the port is different |
+| In the container every payment stays `PENDING` | the container has no access to the internet, or the quota of random.org is used up (the log has `The random number service did not help`); a stand-in service can be set with `RANDOM_API_URI` |
+| The log has `MongoTimeoutException` or `Connection refused` at the start | MongoDB is not running, its port is not published to the host (start it with the file `docker-compose.dev.yml`, see "Run locally (the application in the IDE)") or it is still starting (use `--wait`) |
 | Every call is a 401 and the log has `A token could not be verified` | the Authentication Service is not running or `AUTH_JWKS_URI` points to another address; in a container `localhost` is the container itself |
 | Every call is a 401 and the log has no such line | the token is not valid: expired (15 minutes), another issuer (`JWT_ISSUER`), or a refresh token instead of an access token |
 | `POST /api/payments` is a 403 for an admin | the token has no `user_id`: the first admin of the Authentication Service has no profile, so there is no payer. Pay as a user |
 | `from` or `before` is a 400 | the value is not an ISO-8601 instant, or the `+` of an offset was sent as a space: use `Z` or `%2B` |
 | `Connection to node -1 (localhost/127.0.0.1:9092) could not be established` in the log | Kafka is not running (`docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d mongodb kafka`) or `KAFKA_BOOTSTRAP_SERVERS` points to another port. The application still starts; the topic is created at the next start |
-| ERROR `Event of payment ... NOT published (TimeoutException)` | Kafka was not reachable, or the topic does not exist (Kafka was started after the application, or `docker compose down` removed it: restart the application). The payment is saved. Start Kafka, and tell the Order Service about the payment by hand if it matters |
+| WARN `Event of payment ... not confirmed (TimeoutException), it will be sent again` | Kafka was not reachable, or the topic does not exist (Kafka was started after the application, or `docker compose down` removed it: restart the application). The payment is saved and its event waits in the outbox; it is sent again every second until the broker confirms it, so nothing has to be done by hand once Kafka is back. |
 | The first changeSet fails because the collection `payments` already exists | The collection was created by hand (for example by an `insertMany` in `mongosh`) before the application first started, so it has no validator and no indexes. `db.payments.drop()` in `mongosh` and start the application again, or `docker compose down -v` |

@@ -6,7 +6,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 /**
- * The event {@code CREATE_PAYMENT} that the Payment Service sends to the topic
+ * The event {@code PAYMENT_COMPLETED} that the Payment Service sends to the topic
  * {@code payment-events} after it has saved a payment. The Order Service reads it and moves the
  * order to the next status.
  *
@@ -15,7 +15,7 @@ import java.util.UUID;
  * new topic, not an edit. The JSON of the event is pinned by a test on both sides.
  *
  * @param eventId   id of the event; the same payment always gives the same id
- * @param eventType the kind of the event, always {@link #CREATE_PAYMENT}
+ * @param eventType the kind of the event, always {@link #PAYMENT_COMPLETED}
  * @param paymentId id of the payment document in MongoDB
  * @param orderId   id of the paid order in the Order Service
  * @param userId    id of the payer in the User Service
@@ -36,5 +36,5 @@ public record PaymentEvent(
   @JsonFormat(shape = JsonFormat.Shape.STRING) Instant occurredAt) {
 
   /** The only kind of event of this topic for now. */
-  public static final String CREATE_PAYMENT = "CREATE_PAYMENT";
+  public static final String PAYMENT_COMPLETED = "PAYMENT_COMPLETED";
 }
